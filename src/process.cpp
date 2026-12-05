@@ -272,9 +272,9 @@ namespace proc {
     }
 #endif
     if (!prepare_display(launch_session, &lifecycle_lock)) {
-      if(!launch_session->start_scope.empty()&&!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
-      release_display();
+      release_display(launch_session->display_owner);
       managed_session.cleared();
+      if(!launch_session->start_scope.empty())managed_session.finish_start_operation(launch_session->start_scope.operation);
       return 503;
     }
 #else
@@ -820,12 +820,15 @@ namespace proc {
     bool prepared=false;
     auto failed_prepare=util::fail_guard([&]{if(!prepared){
 #ifdef LUMA_MANAGED_UI
-if(!launch_session->start_scope.empty()&&!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return;
+if(!launch_session->start_scope.empty()&&!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id)){
+  (void)release_display(launch_session->display_owner);
+  return;
+}
 #endif
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
 if(luma::start_failure::request_code().empty())luma::start_failure::reject("virtualDisplayUnavailable");
 #endif
-BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display lease.";(void)release_display();}});
+BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display lease.";(void)release_display(launch_session->display_owner);}});
     const auto render_width = launch_session->width ? launch_session->width : 1920;
     const auto render_height = launch_session->height ? launch_session->height : 1080;
 #ifdef _WIN32

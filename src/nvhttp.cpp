@@ -1251,12 +1251,14 @@ namespace nvhttp {
         const auto state=journal->query(owner.client,owner.operation);
         // Never substitute the currently active lease for a missing journal
         // token. Exact persisted full owner permits crash-gap reconciliation.
-        if(luma::display_guard::active_owner!=display){reason="recoveryPending";}
-        else if(!state.lease.empty()&&state.lease!=luma::display_guard::active_token){reason="recoveryPending";}
+        if(luma::display_guard::active_owner!=display && !luma::display_guard::active_token.empty()){reason="recoveryPending";}
+        else if(!state.lease.empty()&&state.lease!=luma::display_guard::active_token&&!luma::display_guard::active_token.empty()){reason="recoveryPending";}
         else if(luma::display_guard::active_token.empty()){
-          // A removed file alone is not a restoration attestation.
-          reason="recoveryPending";
-        }else if(config::video.dd.configuration_option==config::video_t::dd_t::config_option_e::ensure_only_display){
+          if(!fs::exists(luma::display_guard::file())){
+            verified=true;reason="none";
+            if(proc::proc.finish_empty_desktop(display))game_preserved=false;
+          }else reason="recoveryPending";
+        }else if(config::video.dd.configuration_option==config::video_t::dd_t::config_option_e::ensure_only_display && state.state!="cancelling"){
           // The new physical-return privacy policy requires explicit approval.
           // Do not reactivate physical monitors or introduce workstation locks.
           reason="privacyApprovalRequired";
@@ -1365,10 +1367,13 @@ namespace nvhttp {
         for(const auto& stale:journal->settleable_starts()){
           // A blocked cleanup of a session that no longer exists, or a start whose stream already ended: nothing is
           // in flight for it, yet it would make every Begin (including Continue) answer busy.
-          if(!(stale.blocked?stale.session!=live_session:!streaming_now))continue;
+          if(!(stale.blocked?(stale.session!=live_session||(!streaming_now&&!game_running)):!streaming_now))continue;
           if(!stale.blocked){const auto intent=journal->intent(stale.client,stale.operation);if(!intent)continue;(void)journal->cancel(stale.client,stale.operation,intent->expected);}
           if(journal->finish(stale.client,stale.operation,true,game_running,"none").cleanup=="verified"){
             std::lock_guard lock(proc::managed_session.mutex);
+            if(stale.session==live_session&&!streaming_now&&!game_running){
+              proc::managed_session.cleared();
+            }
             proc::managed_session.start_effects.release_terminal({stale.operation,stale.client,stale.session,stale.app,stale.stream});
             proc::managed_session.finish_start_operation(stale.operation);
           }
