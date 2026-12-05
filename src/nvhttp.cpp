@@ -1330,6 +1330,15 @@ namespace nvhttp {
         std::lock_guard lock(proc::managed_session.mutex);auto current=proc::managed_session.snapshot();
         if(current.owner!=*client||luma::start_intent::lower_uuid(current.session)!=q.expected_session||luma::start_intent::lower_uuid(current.app)!=q.expected_app||current.app!=app->uuid)return failure("unauthorized");
       }
+      // A cleanup left 'blocked' for a session that no longer exists (a Host restart blocks every in-flight start)
+      // would otherwise make every later Begin answer busy until the journal file is removed by hand.
+      {
+        std::string live_session;
+        {std::lock_guard lock(proc::managed_session.mutex);live_session=proc::managed_session.snapshot().session;}
+        const bool game_running=!proc::proc.get_running_app_uuid().empty();
+        for(const auto& stale:journal->blocked_cleanups())
+          if(stale.session!=live_session)(void)journal->finish(stale.client,stale.operation,true,game_running,"none");
+      }
       // No lifecycle/guardian lock survives across the durable writer.
       result=journal->begin(std::move(q));
     }

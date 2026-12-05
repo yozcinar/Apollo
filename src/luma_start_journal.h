@@ -483,6 +483,18 @@ public:
                 e.value.state == "streaming");
     return false;
   }
+  struct blocked_cleanup {std::string client, operation, session;};
+  // Operations whose cleanup was left 'blocked' (a restart blocks every in-flight start, or a cleanup that could
+  // not be proved). They count as unresolved, so every later Begin answers busy until something settles them.
+  std::vector<blocked_cleanup> blocked_cleanups() const {
+    std::lock_guard lock(state_mutex_);
+    std::vector<blocked_cleanup> found;
+    for (const auto &client : published_)
+      for (const auto &e : client.second.records)
+        if (e.value.state == "cancelling" && e.value.cleanup == "blocked" && e.value.cancellation_requested)
+          found.push_back({client.first, e.intent.operation, e.value.session});
+    return found;
+  }
   bool has_active() const {
     std::lock_guard lock(state_mutex_);
     if (!ready_)
