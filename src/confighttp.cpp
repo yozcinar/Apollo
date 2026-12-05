@@ -40,6 +40,7 @@
 #include "stream.h"
 #include "luma_display_modes.h"
 #include "luma_start_failure.h"
+#include "luma_start_http.h"
 #include "luma_display_guard.h"
 #include "utility.h"
 #include "uuid.h"
@@ -96,6 +97,15 @@ namespace confighttp {
     headers.emplace("X-Frame-Options", "DENY");
     headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
     response->write(output_tree.dump(), headers);
+  }
+
+  void send_scoped_start_reply(resp_https_t response,const luma::start_http::reply &reply) {
+    const SimpleWeb::CaseInsensitiveMultimap headers{{"Content-Type","application/json"},
+      {"X-Frame-Options","DENY"},{"Content-Security-Policy","frame-ancestors 'none';"}};
+    response->write(static_cast<SimpleWeb::StatusCode>(reply.status),reply.body,headers);
+  }
+  void send_scoped_start_failure(resp_https_t response,const std::string &code) {
+    send_scoped_start_reply(response,luma::start_http::prestate_failure(code));
   }
 
   /**
@@ -160,12 +170,13 @@ namespace confighttp {
    * @param request The HTTP request object.
    * @return True if allowed, false otherwise.
    */
-  bool checkIPOrigin(resp_https_t response, req_https_t request) {
+  bool checkIPOrigin(resp_https_t response, req_https_t request, bool scoped = false) {
     auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
     auto ip_type = net::from_address(address);
     if (ip_type > http::origin_web_ui_allowed) {
       BOOST_LOG(info) << "Web UI: ["sv << address << "] -- denied"sv;
-      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      if(scoped)send_scoped_start_failure(response,"unauthorized");
+      else response->write(SimpleWeb::StatusCode::client_error_forbidden);
       return false;
     }
     return true;
@@ -180,17 +191,19 @@ namespace confighttp {
    *
    * This function uses session cookies (if set) and ensures they have not expired.
    */
-  bool authenticate(resp_https_t response, req_https_t request, bool needsRedirect = false) {
-    if (!checkIPOrigin(response, request))
+  bool authenticate(resp_https_t response, req_https_t request, bool needsRedirect = false, bool scoped = false) {
+    if (!checkIPOrigin(response, request, scoped))
       return false;
     // If credentials not set, redirect to welcome.
     if (config::sunshine.username.empty()) {
-      send_redirect(response, request, "/welcome");
+      if(scoped)send_scoped_start_failure(response,"unauthorized");
+      else send_redirect(response, request, "/welcome");
       return false;
     }
     // Guard: on failure, redirect if requested.
     auto fg = util::fail_guard([&]() {
-      if (needsRedirect) {
+      if(scoped)send_scoped_start_failure(response,"unauthorized");
+      else if (needsRedirect) {
         std::string redir_path = "/login?redir=.";
         redir_path += request->path;
         send_redirect(response, request, redir_path.c_str());
@@ -209,8 +222,9 @@ namespace confighttp {
     if (cookies == request->header.end())
       return false;
     auto authCookie = getCookieValue(cookies->second, "auth");
-    if (authCookie.empty() ||
-        util::hex(crypto::hash(authCookie + config::sunshine.salt)).to_string() != sessionCookie)
+    if (!luma::start_http::cookie_valid(sessionCookie,authCookie,false,[](std::string_view value){
+        return util::hex(crypto::hash(std::string(value) + config::sunshine.salt)).to_string();
+      }))
       return false;
     fg.disable();
     return true;
@@ -261,29 +275,17 @@ namespace confighttp {
    * @param request The HTTP request object.
    * @param contentType The required content type.
    */
-  bool validateContentType(resp_https_t response, req_https_t request, const std::string_view& contentType) {
+  bool validateContentType(resp_https_t response, req_https_t request, const std::string_view& contentType, bool scoped = false) {
     auto requestContentType = request->header.find("content-type");
     if (requestContentType == request->header.end()) {
-      bad_request(response, request, "Content type not provided");
+      if(scoped)send_scoped_start_failure(response,"invalid");
+      else bad_request(response, request, "Content type not provided");
       return false;
     }
 
-    // Extract the media type part before any parameters (e.g., charset)
-    std::string actualContentType = requestContentType->second;
-    size_t semicolonPos = actualContentType.find(';');
-    if (semicolonPos != std::string::npos) {
-      actualContentType = actualContentType.substr(0, semicolonPos);
-    }
-
-    // Trim whitespace and convert to lowercase for case-insensitive comparison
-    boost::algorithm::trim(actualContentType);
-    boost::algorithm::to_lower(actualContentType);
-
-    std::string expectedContentType(contentType);
-    boost::algorithm::to_lower(expectedContentType);
-
-    if (actualContentType != expectedContentType) {
-      bad_request(response, request, "Content type mismatch");
+    if (!luma::start_http::media_type_matches(requestContentType->second,std::string(contentType))) {
+      if(scoped)send_scoped_start_failure(response,"invalid");
+      else bad_request(response, request, "Content type mismatch");
       return false;
     }
     return true;
@@ -650,31 +652,17 @@ namespace confighttp {
   }
 
   void scopedStartAction(resp_https_t response,req_https_t request,const std::string& action) {
-    // Reject remote clients before auth/parsing and before any native state lookup.
-    if(!request->remote_endpoint().address().is_loopback()){send_unauthorized(response,request);return;}
-    if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+    // Remote callers are denied before credential work, parsing or state lookup.
+    if(!request->remote_endpoint().address().is_loopback()){send_scoped_start_failure(response,"unauthorized");return;}
+    if(!validateContentType(response,request,"application/json",true)||!authenticate(response,request,false,true))return;
+    nlohmann::json data;
+    try {data=luma::start_http::parse_request(request->content.string(),action);}
+    catch(...){send_scoped_start_failure(response,"invalid");return;}
     try {
-      const auto raw=request->content.string();if(raw.size()<2||raw.size()>4096)throw std::runtime_error("Invalid start request");
-      std::vector<std::set<std::string>> keys;bool valid=true;
-      auto callback=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& value){
-        if(depth>8){valid=false;return false;}
-        if(event==nlohmann::json::parse_event_t::object_start)keys.emplace_back();
-        else if(event==nlohmann::json::parse_event_t::key){if(keys.empty()||!keys.back().insert(value.get<std::string>()).second)valid=false;}
-        else if(event==nlohmann::json::parse_event_t::object_end){if(keys.empty())valid=false;else keys.pop_back();}
-        else if(event==nlohmann::json::parse_event_t::value&&(value.is_null()||value.is_number_float()||value.is_boolean()))valid=false;
-        return valid;
-      };
-      const auto data=nlohmann::json::parse(raw,callback);if(!valid||!data.is_object())throw std::runtime_error("Invalid start request");
-      std::set<std::string> expected{"schemaVersion","engineCertificateFingerprint","operationID"};
-      if(action!="state")expected.insert("expectedStartRevision");
-      if(action=="begin")for(const auto* field:{"kind","appID","expectedSessionID","expectedAppUUID"})expected.insert(field);
-      if(data.size()!=expected.size())throw std::runtime_error("Invalid start request");
-      for(const auto& field:expected)if(!data.contains(field))throw std::runtime_error("Invalid start request");
-      if(!data.at("schemaVersion").is_number_unsigned()||data.at("schemaVersion")!=1)throw std::runtime_error("Invalid start request");
-      if(action!="state"&&(!data.at("expectedStartRevision").is_number_unsigned()||data.at("expectedStartRevision").get<std::uint64_t>()>2147483647))throw std::runtime_error("Invalid start request");
-      for(const auto& field:expected)if(field!="schemaVersion"&&field!="expectedStartRevision"&&(!data.at(field).is_string()||data.at(field).get_ref<const std::string&>().size()>64))throw std::runtime_error("Invalid start request");
-      auto result=nvhttp::managed_start_action(data,action);if(result.dump().size()>4096)throw std::runtime_error("Oversized start result");send_response(response,result);
-    }catch(...){send_response(response,{{"errorCode","invalid"}});}
+      const auto result=nvhttp::managed_start_action(data,action);
+      if(result.dump().size()>4096){send_scoped_start_failure(response,"ioFailure");return;}
+      send_scoped_start_reply(response,luma::start_http::response_for(result));
+    }catch(...){send_scoped_start_failure(response,"ioFailure");}
   }
 
   void getLumaSession(resp_https_t response, req_https_t request) {
