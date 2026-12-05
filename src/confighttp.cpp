@@ -1584,7 +1584,12 @@ namespace confighttp {
     server.resource["^/images/logo-apollo-45.png$"]["GET"] = getApolloLogoImage;
     server.resource["^/assets\\/.+$"]["GET"] = getNodeModules;
     server.config.reuse_address = true;
+#ifdef LUMA_MANAGED_UI
+    // The companion owns enrollment. No managed administration endpoint is exposed to the LAN.
+    server.config.address = "127.0.0.1";
+#else
     server.config.address = net::af_to_any_address_string(address_family);
+#endif
     server.config.port = port_https;
 
     auto accept_and_run = [&](auto *server) {
