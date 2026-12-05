@@ -670,6 +670,30 @@ namespace confighttp {
     }catch(...){send_scoped_start_failure(response,"ioFailure");}
   }
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  void existingStartAction(resp_https_t response,req_https_t request) {
+    // The local socket tuple and process creation time prove the calling Host;
+    // all target process identity comes from native observation, not this body.
+    const auto remote=request->remote_endpoint(),local=request->local_endpoint();
+    if(!remote.address().is_v4()||!local.address().is_v4()||!remote.address().is_loopback()||!local.address().is_loopback()){
+      send_response(response,{{"schemaVersion",2},{"errorCode","unauthorized"}});return;
+    }
+    if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+    nlohmann::json data;
+    try {data=luma::stream_intent::parse_existing(request->content.string());}
+    catch(const luma::stream_intent::unsupported_existing&) {send_response(response,{{"schemaVersion",2},{"errorCode","unsupported"}});return;}
+    catch(...) {send_response(response,{{"schemaVersion",2},{"errorCode","invalid"}});return;}
+    try {
+      const auto expected=luma::lifecycle::expected_host_image(local.port());
+      if(!expected){send_response(response,{{"schemaVersion",2},{"errorCode","identityUnavailable"}});return;}
+      auto owner=luma::lifecycle::bind_existing_host(remote.address().to_v4().to_uint(),local.address().to_v4().to_uint(),
+        remote.port(),local.port(),data.at("hostCreationTime").get<std::uint64_t>(),*expected);
+      if(!owner){send_response(response,{{"schemaVersion",2},{"errorCode","identityUnavailable"}});return;}
+      auto result=nvhttp::managed_existing_start(data,std::move(owner));result["schemaVersion"]=2;send_response(response,result);
+    } catch(...) {send_response(response,{{"schemaVersion",2},{"errorCode","ioFailure"}});}
+  }
+#endif
+
   void getLumaSession(resp_https_t response, req_https_t request) {
     if(!authenticate(response,request)) return;
     luma::session_snapshot state;std::string display_lease;
@@ -1852,6 +1876,9 @@ namespace confighttp {
       try{const auto data=luma::stream_intent::parse(request->content.string(),action);auto result=nvhttp::managed_start_action(data,action);result["schemaVersion"]=2;send_response(response,result);}
       catch(const std::exception&){send_response(response,{{"schemaVersion",2},{"errorCode","invalid"}});}
     };
+#if defined(_WIN32)
+    server.resource["^/api/luma/start/existing/v1/begin$"]["POST"] = existingStartAction;
+#endif
     server.resource["^/api/luma/start/begin$"]["POST"] = [](resp_https_t response,req_https_t request){scopedStartAction(response,request,"begin");};
     server.resource["^/api/luma/start/cancel$"]["POST"] = [](resp_https_t response,req_https_t request){scopedStartAction(response,request,"cancel");};
     server.resource["^/api/luma/start/state$"]["POST"] = [](resp_https_t response,req_https_t request){scopedStartAction(response,request,"state");};

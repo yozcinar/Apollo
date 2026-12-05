@@ -33,6 +33,9 @@
 #include "platform/common.h"
 #include "process.h"
 #include "luma_game_placement.h"
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+#include "luma_session_lifecycle_v2.h"
+#endif
 #include "nvhttp.h"
 #include "luma_display_modes.h"
 #include "httpcommon.h"
@@ -184,22 +187,56 @@ namespace proc {
 #endif
   }
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  static bool luma_group_has_processes(const boost::process::v1::group& group);
+#endif
   int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
     std::unique_lock lifecycle_lock(managed_session.mutex);
     if(managed_session.closing || managed_session.preparing_display || managed_session.close_recovery_pending) return 503;
 #ifdef LUMA_MANAGED_UI
-    if((managed_session.start_pending()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+    if((managed_session.start_pending()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id)) {
+#if defined(_WIN32)
+      if(launch_session->existing_only&&luma::start_failure::request_code().empty()){
+        const auto proof=managed_session.start_effects.existing_proof(launch_session->start_scope);
+        luma::start_failure::request_code()=proof&&proof->valid()?"cancelled":"identityUnavailable";
+      }
+#endif
+      return 503;
+    }
+#endif
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    std::shared_ptr<luma::lifecycle::existing_target_proof> existing_pin;
+    if(launch_session->existing_only){
+      existing_pin=std::dynamic_pointer_cast<luma::lifecycle::existing_target_proof>(managed_session.start_effects.existing_proof(launch_session->start_scope));
+      const auto state=managed_session.snapshot();
+      const bool pin_valid=existing_pin&&existing_pin->valid();
+      if(!luma::start_intent::existing_process_slot_clean(pin_valid,!state.session.empty()||_app_id>0,
+           _process.valid(),luma_group_has_processes(_process_group),bool(_launch_session)||!_adopted_game.empty(),!_app.prep_cmds.empty())){
+        if(luma::start_failure::request_code().empty())luma::start_failure::request_code()=pin_valid?"sessionChanged":"identityUnavailable";
+        return 503;
+      }
+    }
+#endif
+#ifdef LUMA_MANAGED_UI
     if(!launch_session->start_scope.empty()&&!managed_session.start_effects.enter(launch_session->start_scope))return 503;
 #endif
-    if (_app_id == input_only_app_id) {
-      terminate(false, false);
-      std::this_thread::sleep_for(1s);
-    } else {
-      // Ensure starting from a clean slate
-      terminate(false, false);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(!launch_session->existing_only)
+#endif
+    {
+      if (_app_id == input_only_app_id) {
+        terminate(false, false);
+        std::this_thread::sleep_for(1s);
+      } else {
+        // Ensure starting from a clean slate
+        terminate(false, false);
+      }
     }
 
     _app = app;
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    luma::start_intent::restrict_existing_commands(launch_session->existing_only,_app,*launch_session);
+#endif
     _app_id = util::from_view(app.id);
     _app_name = app.name;
     _launch_session = launch_session;
@@ -207,7 +244,8 @@ namespace proc {
     allow_client_commands = app.allow_client_commands;
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     auto game_identity=luma::game_process::catalog(app.uuid,app.cmd);
-    _adopted_game=luma::game_process::scan(game_identity.paths);
+    if(launch_session->existing_only)_adopted_game={existing_pin->identity};
+    else _adopted_game=luma::game_process::scan(game_identity.paths);
     _adopted_scope=managed_session.snapshot();
     const bool adopting_game=!_adopted_game.empty();
     if(adopting_game)BOOST_LOG(info)<<"Luma adopting running game without launch command session="<<_adopted_scope.session<<" app="<<_adopted_scope.app<<" pid="<<_adopted_game.front().pid;
@@ -268,7 +306,7 @@ namespace proc {
 
 #ifdef LUMA_MANAGED_UI
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    if(game_identity.steam&&game_identity.paths.empty()){
+    if(!launch_session->existing_only&&game_identity.steam&&game_identity.paths.empty()){
       luma::start_failure::reject("gameIdentityUnavailable");return 503;
     }
 #endif

@@ -1,11 +1,20 @@
 #pragma once
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+// Win32 RPC headers define uuid_t as a macro. Preserve the caller's macro
+// state: this header can be included after Apollo's own uuid_t declaration.
+#pragma push_macro("uuid_t")
+#include <winsock2.h>
 #include <condition_variable>
+#include <cstddef>
+#include <iphlpapi.h>
+#include <shlobj.h>
+#pragma pop_macro("uuid_t")
 #include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <set>
+#include <utility>
 #include "process.h"
 #include "nvhttp.h"
 #include "rtsp.h"
@@ -59,9 +68,130 @@ inline json snapshot_json(const std::string&fingerprint){
  if(state.games.size()>64||response.dump().size()>7000){response["valid"]=false;response["reason"]="unknown";response["games"]=json::array();}return response;
 }
 struct pinned_process {HANDLE handle=nullptr;~pinned_process(){if(handle)CloseHandle(handle);}};
+inline std::optional<std::vector<start_intent::tcp_owner_row>> tcp_owner_snapshot() {
+ try {
+  ULONG size=0;
+  if(GetExtendedTcpTable(nullptr,&size,FALSE,AF_INET,TCP_TABLE_OWNER_PID_CONNECTIONS,0)!=ERROR_INSUFFICIENT_BUFFER||
+     size<offsetof(MIB_TCPTABLE_OWNER_PID,table)||size>16*1024*1024)return {};
+  const ULONG capacity=size;std::vector<std::uint64_t> storage((size+7)/8);
+  if(GetExtendedTcpTable(storage.data(),&size,FALSE,AF_INET,TCP_TABLE_OWNER_PID_CONNECTIONS,0)!=NO_ERROR||
+     size>capacity||size<offsetof(MIB_TCPTABLE_OWNER_PID,table))return {};
+  const auto *table=reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(storage.data());
+  if(table->dwNumEntries>(size-static_cast<ULONG>(offsetof(MIB_TCPTABLE_OWNER_PID,table)))/sizeof(MIB_TCPROW_OWNER_PID))return {};
+  std::vector<start_intent::tcp_owner_row> rows;rows.reserve(table->dwNumEntries);
+  for(DWORD i=0;i<table->dwNumEntries;++i){const auto &row=table->table[i];
+   rows.push_back({ntohl(row.dwLocalAddr),ntohl(row.dwRemoteAddr),ntohs(static_cast<std::uint16_t>(row.dwLocalPort)),
+                   ntohs(static_cast<std::uint16_t>(row.dwRemotePort)),row.dwOwningPid,row.dwState==MIB_TCP_STATE_ESTAB});}
+  return rows;
+ }catch(...){return {};}
+}
+inline bool same_process_user(HANDLE process) {
+ try {
+  pinned_process theirs,ours;
+  if(!OpenProcessToken(process,TOKEN_QUERY,&theirs.handle))return false;
+  if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&ours.handle))return false;
+  DWORD their_size=0,our_size=0;
+  (void)GetTokenInformation(theirs.handle,TokenUser,nullptr,0,&their_size);
+  (void)GetTokenInformation(ours.handle,TokenUser,nullptr,0,&our_size);
+  if(!their_size||!our_size||their_size>65536||our_size>65536)return false;
+  std::vector<std::uint64_t> their_data((their_size+7)/8),our_data((our_size+7)/8);
+  if(!GetTokenInformation(theirs.handle,TokenUser,their_data.data(),their_size,&their_size)||
+     !GetTokenInformation(ours.handle,TokenUser,our_data.data(),our_size,&our_size))return false;
+  auto *their_user=reinterpret_cast<TOKEN_USER*>(their_data.data());auto *our_user=reinterpret_cast<TOKEN_USER*>(our_data.data());
+  return IsValidSid(their_user->User.Sid)&&IsValidSid(our_user->User.Sid)&&EqualSid(their_user->User.Sid,our_user->User.Sid);
+ }catch(...){return false;}
+}
+// The expected image is derived by the native Host from its own channel and
+// installation root, never from the remotely supplied request payload.
+struct existing_host_proof {
+ DWORD pid=0;unsigned long long created=0;std::wstring expected_image;std::shared_ptr<pinned_process> pinned;
+ existing_host_proof(DWORD p,unsigned long long c,std::wstring image,std::shared_ptr<pinned_process> pin):pid(p),created(c),expected_image(std::move(image)),pinned(std::move(pin)){}
+ bool valid() const {
+  if(!pinned||!pinned->handle||!pid||!created||expected_image.empty()||
+     WaitForSingleObject(pinned->handle,0)!=WAIT_TIMEOUT||GetProcessId(pinned->handle)!=pid)return false;
+  DWORD own_session=0,host_session=0;
+  return ProcessIdToSessionId(GetCurrentProcessId(),&own_session)&&ProcessIdToSessionId(pid,&host_session)&&
+    own_session==host_session&&game_process::creation(pinned->handle)==created&&
+    game_process::same_path(game_process::image(pinned->handle),expected_image)&&same_process_user(pinned->handle);
+ }
+};
+inline std::shared_ptr<existing_host_proof> open_existing_host(DWORD pid,const std::wstring &expected_image) {
+ try {
+  if(!pid||expected_image.empty())return {};
+  auto pinned=std::make_shared<pinned_process>();
+  pinned->handle=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+  if(!pinned->handle)return {};
+  const auto created=game_process::creation(pinned->handle);if(!created)return {};
+  auto proof=std::make_shared<existing_host_proof>(pid,created,expected_image,std::move(pinned));
+  return proof->valid()?proof:nullptr;
+ }catch(...){return {};}
+}
+inline std::optional<std::wstring> expected_host_image(std::uint16_t server_port) {
+ try {
+  const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+  if(!SUCCEEDED(init)&&init!=RPC_E_CHANGED_MODE)return {};
+  struct com_guard {bool owned;~com_guard(){if(owned)CoUninitialize();}} com{SUCCEEDED(init)};
+  // FOLDERID_LocalAppData: initialized locally to avoid relying on a separate
+  // GUID library; value is the documented Windows known-folder identifier.
+  const GUID local_id{0xf1b32785,0x6fba,0x4fcf,{0x9d,0x55,0x7b,0x8e,0x7f,0x15,0x70,0x91}};
+  PWSTR raw=nullptr;const HRESULT status=SHGetKnownFolderPath(local_id,0,nullptr,&raw);
+  struct path_guard {PWSTR value;~path_guard(){if(value)CoTaskMemFree(value);}} owned{raw};
+  if(!SUCCEEDED(status)||!raw||!*raw)return {};
+  wchar_t module[32768]{};const DWORD length=GetModuleFileNameW(nullptr,module,32768);
+  if(!length||length>=32768)return {};
+  const std::filesystem::path native(module);
+  const auto host=start_intent::existing_channel_path(std::filesystem::path(raw),native,server_port,game_process::same_path);
+  if(!host)return {};
+  auto safe=[](std::filesystem::path current){
+   for(;;){const auto text=current.wstring();const DWORD flags=GetFileAttributesW(text.c_str());
+    if(flags==INVALID_FILE_ATTRIBUTES||(flags&FILE_ATTRIBUTE_REPARSE_POINT))return false;
+    const auto parent=current.parent_path();if(parent.empty()||parent==current)break;current=parent;}
+   return true;
+  };
+  if(!safe(native)||!safe(*host))return {};
+  return host->wstring();
+ }catch(...){return {};}
+}
+// Inputs are server-observed accepted-socket addresses/ports; expected_image
+// is derived by the Host channel, and expected_birth comes only from its
+// authenticated local request. No process identifier comes from the Mac.
+inline std::shared_ptr<existing_host_proof> bind_existing_host(std::uint32_t client_addr,std::uint32_t server_addr,
+ std::uint16_t client_port,std::uint16_t server_port,std::uint64_t expected_birth,const std::wstring &expected_image) {
+ if(client_addr!=0x7f000001||server_addr!=0x7f000001||expected_image.empty())return {};
+ return start_intent::bind_loopback_lifetime([]{return tcp_owner_snapshot();},
+  [&](std::uint32_t pid){return open_existing_host(pid,expected_image);},client_port,server_port,GetCurrentProcessId(),expected_birth);
+}
+// Retains the server-selected handle and exact observed identity inside the
+// existing start reservation. The client never supplies a PID or image path.
+struct existing_target_proof final : start_intent::existing_process_proof {
+ game_process::identity identity;std::shared_ptr<pinned_process> pinned;std::shared_ptr<existing_host_proof> host;
+ existing_target_proof(game_process::identity value,std::shared_ptr<pinned_process> pin,std::shared_ptr<existing_host_proof> owner):identity(std::move(value)),pinned(std::move(pin)),host(std::move(owner)){}
+ bool valid() const override {
+  if(!host||!host->valid()||!pinned||!pinned->handle||!identity.pid||!identity.created||identity.executable.empty()||
+     WaitForSingleObject(pinned->handle,0)!=WAIT_TIMEOUT||GetProcessId(pinned->handle)!=identity.pid)return false;
+  DWORD own_session=0,target_session=0;
+  return ProcessIdToSessionId(GetCurrentProcessId(),&own_session)&&ProcessIdToSessionId(identity.pid,&target_session)&&
+    own_session==target_session&&game_process::creation(pinned->handle)==identity.created&&
+    game_process::same_path(game_process::image(pinned->handle),identity.executable);
+ }
+};
+// The observation identifies the game, never a client-provided PID/path.
+// The OS handle is reopened and checked before it can enter a reservation.
+inline std::shared_ptr<existing_target_proof> pin_observed_target(
+ const snapshot &view,const std::string &boot,const std::string &observation_epoch,
+ std::uint64_t expected_revision,const std::string &game_uuid,
+ std::shared_ptr<existing_host_proof> host) {
+ if(boot!=epoch||observation_epoch!=epoch||!host||!host->valid())return {};
+ const auto identity=start_intent::select_existing_identity(view.valid,view.revision,expected_revision,view.games,game_uuid);
+ if(!identity)return {};
+ auto process=game_process::checked(*identity,0);if(!process)return {};
+ auto pinned=std::make_shared<pinned_process>();pinned->handle=process;
+ auto proof=std::make_shared<existing_target_proof>(*identity,std::move(pinned),std::move(host));
+ return proof->valid()?proof:std::shared_ptr<existing_target_proof>{};
+}
 struct operation {std::string id,owner,session,target,lease,request_signature;std::vector<game_process::identity> processes;std::vector<std::shared_ptr<pinned_process>> pinned;display_owner display;std::shared_ptr<void> held;json value;bool force=false;std::atomic<bool> restored{false};unsigned long long generation=0;};
 class close_service {
- std::mutex mutex;std::condition_variable wake;std::deque<std::shared_ptr<operation>> queue;std::map<std::string,std::shared_ptr<operation>> records;std::map<std::string,std::pair<std::string,json>> terminal;std::deque<std::string> terminal_order;bool stopping=false;std::thread worker;
+ std::mutex mutex;std::condition_variable wake;std::deque<std::shared_ptr<operation>> queue;std::map<std::string,std::shared_ptr<operation>> records;std::map<std::string,std::pair<std::string,json>> terminal;std::deque<std::string> terminal_order;bool stopping=false,worker_active=false;std::thread worker;
  void update(const std::shared_ptr<operation>&op,const std::string&state,const std::string&error="none"){std::lock_guard lock(mutex);op->value["state"]=state;op->value["errorCode"]=error;}
  void run(const std::shared_ptr<operation>&op){
   struct effects {
@@ -100,8 +230,14 @@ class close_service {
  }
 
  public:
- close_service():worker([this]{for(;;){std::shared_ptr<operation>op;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;op=queue.front();queue.pop_front();}run(op);}}){}
+ close_service():worker([this]{for(;;){std::shared_ptr<operation>op;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;op=queue.front();queue.pop_front();worker_active=true;}run(op);{std::lock_guard lock(mutex);worker_active=false;}}}){}
  ~close_service(){{std::lock_guard lock(mutex);stopping=true;}wake.notify_one();worker.join();}
+ // Callback must perform only bounded in-memory admission/lifecycle checks.
+ // Never wait, perform file/network I/O or join a worker while this mutex is held.
+ template<class Callback> bool with_idle_close_worker(Callback callback){
+  std::lock_guard lock(mutex);if(stopping||worker_active||!queue.empty())return false;
+  return callback(std::as_const(records));
+ }
  json action(const json&request,bool begin){
   const auto fingerprint=request.at("engineCertificateFingerprint").get<std::string>();auto owner=nvhttp::managed_start_owner(fingerprint,true);
   const auto id=request.at("operationID").get<std::string>();
@@ -118,7 +254,7 @@ class close_service {
    if(existing!=records.end()){
     auto op=existing->second;
     if(action=="force"&&op->value["state"]=="needsForce"){
-     {std::lock_guard lifecycle(proc::managed_session.mutex);if(proc::managed_session.relationship_generation!=op->generation||!proc::managed_session.snapshot().session.empty()||(!display_guard::active_token.empty()&&(display_guard::active_token!=op->lease||display_guard::active_owner!=op->display)))return {{"schemaVersion",2},{"errorCode","sessionChanged"}};}
+     {std::lock_guard lifecycle(proc::managed_session.mutex);if(proc::managed_session.relationship_generation!=op->generation||proc::managed_session.start_pending()||proc::managed_session.start_effects.blocks_force()||!proc::managed_session.snapshot().session.empty()||(!display_guard::active_token.empty()&&(display_guard::active_token!=op->lease||display_guard::active_owner!=op->display)))return {{"schemaVersion",2},{"errorCode","sessionChanged"}};}
      auto normalized=request;normalized["action"]="graceful";
      if(op->request_signature!=normalized.dump())return {{"schemaVersion",2},{"errorCode","operationChanged"}};
      // Explicit force retries only identities captured by this operation.

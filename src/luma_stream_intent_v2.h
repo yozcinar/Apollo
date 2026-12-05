@@ -1,4 +1,5 @@
 #pragma once
+#define LUMA_EXISTING_WIRE_PARSER 1
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -6,6 +7,7 @@
 #include <string>
 #include <nlohmann/json.hpp>
 #include "luma_start_http.h"
+#include "luma_start_journal.h"
 namespace luma::stream_intent {
 inline nlohmann::json unique_object(const std::string&raw){
  if(raw.size()<2||raw.size()>4096)throw std::invalid_argument("Invalid request size");
@@ -58,6 +60,45 @@ inline nlohmann::json parse(const std::string&raw,const std::string&action) {
  }
  (void)start_http::parse_request(legacy.dump(),action);
  if(action=="begin")data["normalizedOptions"]=options.dump();
+ return data;
+}
+struct unsupported_existing : std::invalid_argument { using std::invalid_argument::invalid_argument; };
+inline nlohmann::json parse_existing(const std::string &raw) {
+ auto data=unique_object(raw);
+ if(!data.contains("evidenceMode")||!data.at("evidenceMode").is_string())throw std::invalid_argument("Missing evidence mode");
+ const auto evidence=data.at("evidenceMode").get<std::string>();
+ if(evidence!="freshObservation"&&evidence!="closeBound")throw unsupported_existing("Unsupported evidence mode");
+ std::set<std::string> fields{"schemaVersion","engineCertificateFingerprint","operationID","expectedStartRevision","evidenceMode","appID","gameUUID","bootID","observationEpoch","expectedRevision","hostCreationTime"};
+ if(evidence=="closeBound"){fields.insert("closeOperationID");fields.insert("sessionID");}
+ for(const auto *optional:{"streamMode","displayContext"})if(data.contains(optional))fields.insert(optional);
+ if(data.size()!=fields.size())throw std::invalid_argument("Unexpected existing-only field");
+ for(const auto &field:fields)if(!data.contains(field))throw std::invalid_argument("Missing existing-only field");
+ if(!data.at("schemaVersion").is_number_unsigned()||data.at("schemaVersion")!=2||
+    !data.at("expectedStartRevision").is_number_unsigned()||data.at("expectedStartRevision").get<std::uint64_t>()>2147483647||
+    !data.at("expectedRevision").is_number_unsigned() || !data.at("hostCreationTime").is_number_unsigned() ||
+    data.at("hostCreationTime").get<std::uint64_t>()==0)throw std::invalid_argument("Invalid existing-only revision or Host lifetime");
+ const auto fingerprint=data.at("engineCertificateFingerprint").get<std::string>();
+ const auto operation=data.at("operationID").get<std::string>();
+ const auto app=data.at("appID").get<std::string>();
+ const auto game=start_intent::lower_uuid(data.at("gameUUID").get<std::string>());
+ const auto boot=data.at("bootID").get<std::string>();const auto epoch=data.at("observationEpoch").get<std::string>();
+ if(fingerprint.size()!=64||fingerprint.find_first_not_of("0123456789abcdef")!=std::string::npos||
+    !start_intent::canonical_uuid(operation)||!start_intent::positive_app(app)||game.empty()||
+    !start_intent::canonical_uuid(boot)||!start_intent::canonical_uuid(epoch))throw std::invalid_argument("Invalid existing-only identity");
+ data["gameUUID"]=game;
+ if(evidence=="closeBound") {
+  const auto close=data.at("closeOperationID").get<std::string>();
+  const auto session=start_intent::lower_uuid(data.at("sessionID").get<std::string>());
+  if(!start_intent::canonical_uuid(close)||session.empty())throw std::invalid_argument("Invalid close-bound identity");
+  data["sessionID"]=session;
+ }
+ // Reuse the established stream-option validation without converting this
+ // intent to Play or publishing a Play operation.
+ nlohmann::json options={{"schemaVersion",2},{"engineCertificateFingerprint",fingerprint},{"operationID",operation},
+   {"expectedStartRevision",data.at("expectedStartRevision")},{"kind","play"},{"appID",app},{"expectedSessionID",""},{"expectedAppUUID",""}};
+ if(data.contains("streamMode"))options["streamMode"]=data.at("streamMode");
+ if(data.contains("displayContext"))options["displayContext"]=data.at("displayContext");
+ data["normalizedOptions"]=parse(options.dump(),"begin").at("normalizedOptions");
  return data;
 }
 inline std::string software_preset(int tier){return tier==0?"ultrafast":tier==2?"fast":"veryfast";}

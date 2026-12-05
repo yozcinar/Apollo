@@ -43,6 +43,9 @@
 #include "uuid.h"
 #include "video.h"
 #include "zwpad.h"
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+#include "luma_session_lifecycle_v2.h"
+#endif
 
 #ifdef _WIN32
   #include "platform/windows/virtual_display.h"
@@ -1230,9 +1233,14 @@ namespace nvhttp {
     if(scope.empty())return journal&&!legacy_client.empty()&&luma::start_intent::legacy_effect(*journal,legacy_client)&&managed_client_allowed(legacy_client);
     if(!journal||!luma::start_intent::owned_effect(*journal,scope)||!start_effects_known(scope))return false;
     const auto intent=journal->intent(scope.client,scope.operation);if(!intent)return false;
+    if(intent->kind=="existing"){
+      std::lock_guard lifecycle(proc::managed_session.mutex);
+      const auto proof=proc::managed_session.start_effects.existing_proof(scope);
+      if(!proof||!proof->valid())return false;
+    }
     std::lock_guard lock(managed_pairing_mutex);
     for(const auto& cert:client_root.named_devices)if(cert->uuid==scope.client)
-      return bool(cert->perm&(intent->kind=="play"?PERM::launch:PERM::_allow_view));
+      return bool(cert->perm&((intent->kind=="play"||intent->kind=="existing")?PERM::launch:PERM::_allow_view));
     return false;
   }
   bool bind_start_lease(const luma::start_intent::scope& scope,const std::string& lease) {
@@ -1244,7 +1252,7 @@ namespace nvhttp {
   // driver and RTSP joins. Intent acceptance never waits for this worker.
   class scoped_cleanup_worker {
     std::mutex mutex;std::condition_variable wake;std::deque<luma::start_intent::scope> queue;
-    std::set<std::string> pending;bool stopping=false;std::thread worker;
+    luma::start_intent::cleanup_exclusion pending;bool stopping=false;std::thread worker;
     static void drain(const luma::start_intent::scope& owner) {
       auto journal=managed_start_journal();if(!journal)return;
       bool no_effects=false,preserved_before_effects=false;
@@ -1317,9 +1325,23 @@ namespace nvhttp {
       (void)journal->finish(owner.client,owner.operation,verified,game_preserved,reason);
     }
   public:
-    scoped_cleanup_worker():worker([this]{for(;;){luma::start_intent::scope owner;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;owner=queue.front();queue.pop_front();}drain(owner);{std::lock_guard lock(mutex);pending.erase(owner.client+owner.operation);}}}){}
+    scoped_cleanup_worker():worker([this]{for(;;){luma::start_intent::scope owner;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;owner=queue.front();queue.pop_front();}drain(owner);{std::lock_guard lock(mutex);pending.finish(owner);}}}){}
     ~scoped_cleanup_worker(){{std::lock_guard lock(mutex);stopping=true;}wake.notify_one();worker.join();}
-    bool enqueue(const luma::start_intent::scope& owner){if(owner.empty())return false;std::lock_guard lock(mutex);const auto key=owner.client+owner.operation;if(pending.count(key))return true;if(stopping||pending.size()>=32)return false;pending.insert(key);queue.push_back(owner);wake.notify_one();return true;}
+    bool enqueue(const luma::start_intent::scope& owner){
+      if(owner.empty())return false;std::lock_guard lock(mutex);if(stopping)return false;
+      const auto result=pending.enqueue(owner);
+      if(result==luma::start_intent::cleanup_exclusion::enqueue_result::already_pending)return true;
+      if(result!=luma::start_intent::cleanup_exclusion::enqueue_result::queued)return false;
+      queue.push_back(owner);wake.notify_one();return true;
+    }
+    // Called before lifecycle reservation; no lifecycle/disk/network work is
+    // performed while this worker mutex is held.
+    bool hold_existing_cleanup(const luma::start_intent::scope& old,const luma::start_intent::scope& next){
+      std::lock_guard lock(mutex);return !stopping&&pending.try_hold(old,next);
+    }
+    bool release_existing_cleanup(const luma::start_intent::scope& old,const luma::start_intent::scope& next){
+      std::lock_guard lock(mutex);return pending.release(old,next);
+    }
   };
   std::atomic<std::shared_ptr<scoped_cleanup_worker>> start_cleanup;
   void queue_start_cleanup(const std::string& client,const std::string& operation) {
@@ -1327,6 +1349,27 @@ namespace nvhttp {
     const auto state=journal->query(client,operation);const auto stream=journal->stream_for(client,operation);
     if(!state.cancellation_requested||state.state=="cancelled"||state.session.empty()||!stream)return;
     (void)cleanup->enqueue({operation,client,state.session,state.app,*stream});
+  }
+  // A writer can finish after the bounded HTTP wait. Reconcile only a fully
+  // committed exact handoff; an ambiguous disk failure keeps both fences.
+  void reconcile_existing_transfer(const std::string& client,const std::string& operation) {
+    auto journal=managed_start_journal();auto cleanup=start_cleanup.load();if(!journal||!cleanup)return;
+    std::optional<std::pair<luma::start_intent::scope,luma::start_intent::scope>> pending;
+    {std::lock_guard lock(proc::managed_session.mutex);pending=proc::managed_session.start_effects.pending_existing_transfer(client,operation);}
+    if(!pending)return;const auto &old=pending->first;const auto &next=pending->second;
+    const auto before=journal->query(client,old.operation);const auto after=journal->query(client,operation);
+    const auto intent=journal->intent(client,operation);
+    if(!intent||intent->kind!="existing"||before.boot!=after.boot||before.state!="cancelled"||
+       before.cleanup!="verified"||!before.game_preserved||before.session!=old.session||before.app!=old.app||
+       (after.state!="accepted"&&after.state!="cancelling"&&after.state!="cancelled"))return;
+    bool committed=false;
+    {std::lock_guard lock(proc::managed_session.mutex);
+      committed=proc::managed_session.start_effects.commit_existing_transfer(old,next);
+      if(committed&&after.state=="cancelled"&&after.cleanup=="none"&&after.cancellation_requested&&
+         proc::managed_session.start_effects.withdraw_existing_before_claim(client,operation))
+        proc::managed_session.finish_start_operation(operation);
+    }
+    if(committed&&cleanup->release_existing_cleanup(old,next))queue_start_cleanup(old.client,old.operation);
   }
   // One scheduled sweep at a time. Disk/CAS runs on the bounded journal writer;
   // no lifecycle/RTSP/display lock is held, and cleanup has its own worker.
@@ -1359,6 +1402,111 @@ namespace nvhttp {
       {"cleanupOutcome",r.cleanup},{"gamePreserved",r.game_preserved},{"sessionID",luma::start_intent::lower_uuid(r.session)},
       {"appUUID",luma::start_intent::lower_uuid(r.app)},{"displayLeaseID",r.lease},{"errorCode",r.error}};
   }
+#if defined(_WIN32)
+  // Existing-only admission is private to the pinned local Host. No client
+  // supplies a PID, path, lifetime handle, or relationship authority.
+  nlohmann::json managed_existing_start(const nlohmann::json& data,std::shared_ptr<luma::lifecycle::existing_host_proof> host) {
+    const auto failure=[](const char*code){return nlohmann::json{{"errorCode",code}};};
+    auto journal=managed_start_journal();auto cleanup=start_cleanup.load();
+    if(!journal||!cleanup||luma::trust_recovery::admission_blocked())return failure("nativeUnavailable");
+    if(!luma::driver_gate::available())return failure("driverBusy");
+    const auto fingerprint=data.at("engineCertificateFingerprint").get<std::string>();
+    const auto client=managed_start_owner(fingerprint,true);if(!client)return failure("unauthorized");
+    const auto game=data.at("gameUUID").get<std::string>();const auto op=data.at("operationID").get<std::string>();
+    const auto mode=data.at("evidenceMode").get<std::string>();
+    auto view=luma::lifecycle::refresh();
+    auto proof=luma::lifecycle::pin_observed_target(view,data.at("bootID").get<std::string>(),
+      data.at("observationEpoch").get<std::string>(),data.at("expectedRevision").get<std::uint64_t>(),game,std::move(host));
+    if(!proof)return failure("identityUnavailable");
+    std::error_code ec;auto lease=fs::symlink_status(luma::display_guard::file(),ec);
+    if(lease.type()!=fs::file_type::not_found||(ec&&ec!=std::errc::no_such_file_or_directory))return failure("displayRestorePending");
+    const auto app_id=data.at("appID").get<std::string>();
+    const auto session=uuid_util::uuid_t::generate().string();
+    luma::start_intent::scope old{},next{op,*client,session,{},"1"};
+    std::optional<luma::start_intent::journal::existing_handoff> old_proof;
+    for(const auto &candidate:journal->handoff_candidates()) {
+      if(candidate.client!=*client||luma::start_intent::lower_uuid(candidate.app)!=game||
+         (mode=="closeBound"&&luma::start_intent::lower_uuid(candidate.session)!=data.at("sessionID").get<std::string>()))continue;
+      if(old_proof)return failure("busy");
+      old={candidate.operation,candidate.client,candidate.session,candidate.app,candidate.stream};
+      auto state=journal->query(candidate.client,candidate.operation);
+      old_proof=luma::start_intent::journal::existing_handoff{state.boot,candidate.client,candidate.operation,
+        candidate.session,candidate.app,candidate.stream,state.result_revision};
+    }
+    if(old_proof)next.app=old.app;
+    bool held=false,reserved=false,transferred=false;
+    std::string prior_start;decltype(proc::managed_session.start_operation_since) prior_start_since{};
+    if(old_proof) { held=cleanup->hold_existing_cleanup(old,next);if(!held)return failure("busy"); }
+    auto resume_cleanup=[&]{if(held&&cleanup->release_existing_cleanup(old,next))queue_start_cleanup(old.client,old.operation);held=false;};
+    const bool admitted=luma::lifecycle::service().with_idle_close_worker([&](const auto &records){
+      std::lock_guard lock(proc::managed_session.mutex);const auto current=proc::managed_session.snapshot();
+      if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||
+         !current.session.empty()||!current.app.empty()||!current.owner.empty()||!rtsp_stream::existing_start_quiescent()||
+         !luma::display_guard::active_token.empty()||!luma::display_guard::active_owner.empty())return false;
+      const auto &apps=proc::proc.get_apps();auto app=std::find_if(apps.begin(),apps.end(),[&](const auto &item){
+        return item.id==app_id&&luma::start_intent::lower_uuid(item.uuid)==game;});
+      if(app==apps.end()||app_id==std::to_string(proc::input_only_app_id)||app_id==std::to_string(proc::terminate_app_id))return false;
+      if(next.app.empty())next.app=app->uuid;
+      if(luma::start_intent::lower_uuid(next.app)!=game)return false;
+      if(mode=="closeBound") {
+        const auto it=records.find(*client+data.at("closeOperationID").get<std::string>());
+        if(it==records.end())return false;const auto &close=*it->second;
+        const auto state=close.value.value("state",std::string{});
+        if(close.owner!=*client||luma::start_intent::lower_uuid(close.session)!=data.at("sessionID").get<std::string>()||
+           luma::start_intent::lower_uuid(close.target)!=game||close.generation!=proc::managed_session.relationship_generation||
+           (state!="needsForce"&&state!="failed")||!close.value.value("streamStopped",false)||!close.restored.load()||
+           close.processes.size()!=1||close.pinned.size()!=1||!close.pinned[0]||
+           close.processes[0].pid!=proof->identity.pid||close.processes[0].created!=proof->identity.created||
+           !luma::game_process::same_path(close.processes[0].executable,proof->identity.executable))return false;
+      }
+      const bool pending=proc::managed_session.start_pending();
+      if(pending&&(!old_proof||proc::managed_session.start_operation!=old.operation))return false;
+      if(old_proof)transferred=proc::managed_session.start_effects.begin_existing_transfer(old,next);
+      else reserved=proc::managed_session.start_effects.reserve(next,true);
+      if(!transferred&&!reserved)return false;
+      if(!proc::managed_session.start_effects.attach_existing_proof(next,proof)) {
+        if(transferred)proc::managed_session.start_effects.rollback_existing_transfer(old,next);
+        else proc::managed_session.start_effects.release_terminal(next);
+        transferred=reserved=false;return false;
+      }
+      prior_start=proc::managed_session.start_operation;prior_start_since=proc::managed_session.start_operation_since;
+      proc::managed_session.begin_start_operation(op);return true;
+    });
+    if(!admitted){resume_cleanup();return failure("busy");}
+    luma::start_intent::request q{*client,op,data.at("expectedStartRevision").get<std::int32_t>(),"existing",app_id,
+      mode=="closeBound"?data.at("sessionID").get<std::string>():std::string{},game};
+    q.stream_options=data.at("normalizedOptions").get<std::string>();q.evidence_mode=mode;
+    q.observation_boot=data.at("bootID").get<std::string>();q.observation_epoch=data.at("observationEpoch").get<std::string>();
+    q.observation_revision=data.at("expectedRevision").get<std::uint64_t>();
+    if(mode=="closeBound")q.close_operation=data.at("closeOperationID").get<std::string>();
+    auto result=old_proof?journal->handoff_existing(std::move(q),*old_proof):journal->begin(std::move(q));
+    const bool uncertain=result.error=="unknown"||result.error=="ioFailure"||result.outcome=="unknown";
+    if(!uncertain) {
+      std::lock_guard lock(proc::managed_session.mutex);
+      if(result.outcome=="accepted"||result.outcome=="noChange") {
+        if(transferred)proc::managed_session.start_effects.commit_existing_transfer(old,next);
+        if(result.state=="cancelled"&&result.cleanup=="none"&&proc::managed_session.start_effects.withdraw_existing_before_claim(*client,op))
+          proc::managed_session.finish_start_operation(op);
+      } else {
+        if(transferred)proc::managed_session.start_effects.rollback_existing_transfer(old,next);
+        else proc::managed_session.start_effects.release_terminal(next);
+        if(proc::managed_session.start_operation==op){
+          proc::managed_session.start_operation=prior_start;proc::managed_session.start_operation_since=prior_start_since;
+        }
+      }
+    }
+    if(!uncertain)resume_cleanup();
+    if(managed_start_owner(fingerprint,true)!=client||!proof->valid()) {
+      const auto cancelled=journal->cancel(*client,op,data.at("expectedStartRevision").get<std::int32_t>());
+      if(cancelled.state=="cancelled"&&cancelled.cleanup=="none"&&cancelled.cancellation_requested){
+        std::lock_guard lock(proc::managed_session.mutex);
+        if(proc::managed_session.start_effects.withdraw_existing_before_claim(*client,op))proc::managed_session.finish_start_operation(op);
+      }
+      queue_start_cleanup(*client,op);return failure("identityChanged");
+    }
+    return start_state_json(result);
+  }
+#endif
   nlohmann::json managed_start_action(const nlohmann::json& data,const std::string& action) {
     const auto failure=[](const char* code){return nlohmann::json{{"errorCode",code}};};
     auto journal=managed_start_journal();if(!journal)return failure("nativeUnavailable");
@@ -1412,6 +1560,15 @@ namespace nvhttp {
       result=journal->begin(std::move(q));
     }
     if(managed_start_owner(fingerprint,play)!=client)return failure("unauthorized");
+    if(action=="state"||action=="cancel")reconcile_existing_transfer(*client,operation);
+    if(action=="cancel"&&result.state=="cancelled"&&result.cancellation_requested&&result.cleanup=="none") {
+      // A pre-claim cancel has no journal scope to enqueue. The durable
+      // cancelled/none receipt excludes later claim; release only its exact
+      // never-entered existing reservation, never an ordinary Play slot.
+      std::lock_guard lifecycle(proc::managed_session.mutex);
+      if(proc::managed_session.start_effects.withdraw_existing_before_claim(*client,operation)&&
+         proc::managed_session.start_operation==operation)proc::managed_session.start_operation.clear();
+    }
     if(action=="cancel"&&result.cancellation_requested)queue_start_cleanup(*client,operation);
     return start_state_json(result);
   }
@@ -1574,17 +1731,34 @@ namespace nvhttp {
     const auto op=luma::start_intent::query_operation(get_arg(args,"uuid",""),args.count("uuid"));
     if(op.empty()){error="unsupported";return false;}
     auto intent=journal->intent(cert->uuid,op);auto prior=journal->query(cert->uuid,op);
-    if(!intent||(intent->kind!=kind&&!(kind=="resume"&&intent->kind=="play"))||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
+    const bool existing=intent&&intent->kind=="existing";
+    if(existing&&kind!="play"){error="unsupported";return false;}
+    if(!intent||(!existing&&intent->kind!=kind&&!(kind=="resume"&&intent->kind=="play"))||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
     std::unique_lock lifecycle(proc::managed_session.mutex);
     auto current=proc::managed_session.snapshot();
-    if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||proc::managed_session.start_pending()){error="busy";return false;}
+    const bool start_pending=proc::managed_session.start_pending();
+    if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||
+       (start_pending&&(!existing||proc::managed_session.start_operation!=op))){error="busy";return false;}
+    if(existing&&!current.session.empty()){error="sessionChanged";return false;}
     if(!current.session.empty()&&(current.owner!=cert->uuid||current.app!=app_uuid)){error="sessionChanged";return false;}
     if(intent->kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
-    auto session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
-    launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
+    std::string session;
+    if(existing){
+      auto reserved=proc::managed_session.start_effects.existing_scope(cert->uuid,op,app_uuid);
+      if(!reserved||proc::managed_session.start_operation!=op||luma::start_intent::lower_uuid(app_uuid)!=intent->expected_app){error="sessionChanged";return false;}
+      const auto proof=proc::managed_session.start_effects.existing_proof(*reserved);
+      if(!proof||!proof->valid()){error="identityUnavailable";return false;}
+      session=reserved->session;
+      launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
+      if(!proc::managed_session.start_effects.rebind_existing_stream(*reserved,launch->start_scope)){error="sessionChanged";return false;}
+      launch->existing_only=true;launch->client_do_cmds.clear();launch->client_undo_cmds.clear();
+    }else{
+      session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
+      launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
+      if(!proc::managed_session.start_effects.reserve(launch->start_scope)){error="busy";return false;}
+      proc::managed_session.begin_start_operation(op);
+    }
     launch->stream_options=intent->stream_options;
-    if(!proc::managed_session.start_effects.reserve(launch->start_scope)){error="busy";return false;}
-    proc::managed_session.begin_start_operation(op);
     lifecycle.unlock();
     // Persist immutable session/app/client/stream before any display or command.
     const auto claimed=journal->claim(cert->uuid,op,prior.result_revision,session,app_uuid,std::to_string(launch->id));
@@ -1594,7 +1768,8 @@ namespace nvhttp {
       // Keep the withdrawn reservation until durable terminality. Clearing its
       // string alone would allow a delayed effect worker to enter afterwards.
       const bool no_effects=proc::managed_session.start_effects.withdraw_before_effects(launch->start_scope);
-      const bool preserved_before_effects=!proc::proc.get_running_app_uuid().empty();
+      const auto existing_proof=existing?proc::managed_session.start_effects.existing_proof(launch->start_scope):nullptr;
+      const bool preserved_before_effects=existing ? bool(existing_proof&&existing_proof->valid()) : !proc::proc.get_running_app_uuid().empty();
       lifecycle.unlock();
       const auto cancelled=journal->cancel(cert->uuid,op,intent->expected);
       if(no_effects){
@@ -1675,11 +1850,22 @@ namespace nvhttp {
     auto appid_str = get_arg(args, "appid", "0");
     auto appuuid_str = get_arg(args, "appuuid", "");
     auto appid = util::from_view(appid_str);
-    auto current_appid = proc::proc.running();
-    auto current_app_uuid = proc::proc.get_running_app_uuid();
     bool is_input_only = config::input.enable_input_only_mode && (appid == proc::input_only_app_id || (appuuid_str == REMOTE_INPUT_UUID));
-
     auto named_cert_p = get_verified_cert(request);
+#ifdef LUMA_MANAGED_UI
+    // Admission must precede running(): the latter can reap a process and run
+    // undo commands. A scoped existing-only request never invokes that path.
+    auto starts=managed_start_journal();
+    if(!starts){tree.put("root.<xmlattr>.status_code",503);tree.put("root.<xmlattr>.luma_error_code","nativeUnavailable");return;}
+    const auto preflight=luma::start_intent::launch_preflight(*starts,named_cert_p->uuid,get_arg(args,"uuid",""),args.count("uuid"),appid_str,appuuid_str,
+      is_input_only||appid==proc::terminate_app_id||appuuid_str==TERMINATE_APP_UUID);
+    if(preflight.mode==luma::start_intent::launch_mode::rejected){tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code",preflight.error);return;}
+    const bool existing_request=preflight.mode==luma::start_intent::launch_mode::existing;
+#else
+    const bool existing_request=false;
+#endif
+    auto current_appid = existing_request ? 0 : proc::proc.running();
+    auto current_app_uuid = existing_request ? std::string{} : proc::proc.get_running_app_uuid();
     auto perm = PERM::launch;
 
     BOOST_LOG(verbose) << "Launching app [" << appid_str << "] with UUID [" << appuuid_str << "]";
@@ -1687,7 +1873,7 @@ namespace nvhttp {
 
     // If we have already launched an app, we should allow clients with view permission to join the input only or current app's session.
     if (
-      current_appid > 0
+      !existing_request && current_appid > 0
       && (appuuid_str != TERMINATE_APP_UUID || appid != proc::terminate_app_id)
       && (is_input_only || appid == current_appid || (!appuuid_str.empty() && appuuid_str == current_app_uuid))
     ) {
@@ -1716,18 +1902,6 @@ namespace nvhttp {
       return;
     }
 
-#ifdef LUMA_MANAGED_UI
-    if(auto starts=managed_start_journal(); starts&&starts->has_active()&&!starts->required(named_cert_p->uuid)){
-      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","busy");return;
-    }
-    if(auto starts=managed_start_journal(); starts&&starts->required(named_cert_p->uuid)){
-      const auto operation=luma::start_intent::query_operation(get_arg(args,"uuid",""),args.count("uuid"));
-      auto intent=starts->intent(named_cert_p->uuid,operation);
-      if(operation.empty()||!intent||intent->kind!="play"||intent->app_id!=appid_str||is_input_only||appid==proc::terminate_app_id||appuuid_str==TERMINATE_APP_UUID){
-        tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","unsupported");return;
-      }
-    }
-#endif
     if (!is_input_only) {
       // Special handling for the "terminate" app
       if (
@@ -1765,7 +1939,6 @@ namespace nvhttp {
     std::string start_error;
     const auto& start_apps=proc::proc.get_apps();
     const auto start_app=std::find_if(start_apps.begin(),start_apps.end(),[&](const auto& app){return app.id==appid_str;});
-    auto starts=managed_start_journal();
     if(starts&&starts->required(named_cert_p->uuid)&&(start_app==start_apps.end()||is_input_only)){
       tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","unsupported");return;
     }
@@ -1848,7 +2021,8 @@ namespace nvhttp {
         }
       } else {
         const auto& apps = proc::proc.get_apps();
-        auto app_iter = std::find_if(apps.begin(), apps.end(), [&appid_str, &appuuid_str](const auto _app) {
+        auto app_iter = std::find_if(apps.begin(), apps.end(), [&appid_str, &appuuid_str, existing_request](const auto &_app) {
+          if(existing_request)return _app.id == appid_str && (appuuid_str.empty() || luma::start_intent::lower_uuid(_app.uuid)==luma::start_intent::lower_uuid(appuuid_str));
           return _app.id == appid_str || _app.uuid == appuuid_str;
         });
 
@@ -1931,6 +2105,13 @@ namespace nvhttp {
       return;
     }
 
+    auto args = request->parse_query_string();
+#ifdef LUMA_MANAGED_UI
+    auto starts=managed_start_journal();
+    if(!starts){tree.put("root.<xmlattr>.status_code",503);tree.put("root.<xmlattr>.luma_error_code","nativeUnavailable");return;}
+    const auto preflight=luma::start_intent::resume_preflight(*starts,named_cert_p->uuid,get_arg(args,"uuid",""),args.count("uuid"));
+    if(preflight.mode==luma::start_intent::launch_mode::rejected){tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code",preflight.error);return;}
+#endif
     auto current_appid = proc::proc.running();
     if (current_appid == 0) {
       tree.put("root.resume", 0);
@@ -1940,7 +2121,6 @@ namespace nvhttp {
       return;
     }
 
-    auto args = request->parse_query_string();
     if (
       args.find("rikey"s) == std::end(args) ||
       args.find("rikeyid"s) == std::end(args)

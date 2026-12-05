@@ -497,6 +497,11 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      // Existing-only admission checks both pending handshake and slots under
+      // this same lifecycle fence; publish cannot race between those checks.
+      std::lock_guard lifecycle(proc::managed_session.mutex);
+#endif
 #ifdef LUMA_MANAGED_UI
       if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return;
 #endif
@@ -653,6 +658,7 @@ namespace rtsp_stream {
     }
 
     bool active_or_draining(){auto slots=_session_slots.lock();return !_session_slots->empty()||_drains.pending();}
+    bool existing_start_quiescent(){return !launch_event.view(0s)&&!active_or_draining();}
     bool await_drained(){return _drains.await(std::chrono::seconds(5));}
 
   private:
@@ -697,6 +703,7 @@ namespace rtsp_stream {
 
   bool prepare_close(const luma::display_owner&owner){return server.prepare_close(owner);}
   bool active_or_draining(){return server.active_or_draining();}
+  bool existing_start_quiescent(){return server.existing_start_quiescent();}
   bool await_drained(){return server.await_drained();}
 
   void terminate_sessions() {

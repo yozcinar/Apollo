@@ -32,6 +32,7 @@ namespace rtsp_stream {
     luma::display_owner display_owner;
     std::string stream_options;
     luma::start_intent::scope start_scope;
+    bool existing_only = false; // Set only by a validated scoped native claim.
 
     crypto::aes_t gcm_key;
     crypto::aes_t iv;
@@ -95,6 +96,7 @@ namespace rtsp_stream {
   void terminate_sessions();
   bool prepare_close(const luma::display_owner& owner);
   bool active_or_draining();
+  bool existing_start_quiescent();
   bool await_drained();
 
   /**

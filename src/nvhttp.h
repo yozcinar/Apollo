@@ -26,6 +26,10 @@ using namespace std::chrono_literals;
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+namespace luma::lifecycle { struct existing_host_proof; }
+#endif
+
 namespace nvhttp {
 
   using args_t = SimpleWeb::CaseInsensitiveMultimap;
@@ -238,6 +242,9 @@ namespace nvhttp {
   void queue_start_cleanup(const std::string&,const std::string&);
   bool bind_start_lease(const luma::start_intent::scope&,const std::string&);
   nlohmann::json managed_start_action(const nlohmann::json&,const std::string&);
+#ifdef _WIN32
+  nlohmann::json managed_existing_start(const nlohmann::json&,std::shared_ptr<luma::lifecycle::existing_host_proof>);
+#endif
 #endif
 #ifndef LUMA_MANAGED_UI
   inline bool managed_start_allowed(const luma::start_intent::scope& scope,const std::string& ={}){return scope.empty();}
