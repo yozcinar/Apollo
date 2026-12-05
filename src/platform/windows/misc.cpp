@@ -975,8 +975,15 @@ namespace platf {
 
     DWORD creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB;
 
-    // Create a new console for interactive processes and use no console for non-interactive processes
+#ifdef LUMA_MANAGED_UI
+    // Managed lifecycle, prep/undo and launch trampolines must never open a
+    // console on the gaming desktop. CREATE_NO_WINDOW only affects console
+    // processes; real game GUIs and OS permission prompts remain visible.
+    creation_flags |= CREATE_NO_WINDOW;
+#else
+    // Preserve upstream behavior outside the Luma managed host.
     creation_flags |= interactive ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
+#endif
 
     // Find the PATH variable in our environment block using a case-insensitive search
     auto sunshine_wenv = boost::this_process::wenvironment();
