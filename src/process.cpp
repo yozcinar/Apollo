@@ -25,6 +25,7 @@
 
 // local includes
 #include "config.h"
+#include "luma_driver_gate.h"
 #include "crypto.h"
 #include "display_device.h"
 #include "file_handler.h"
@@ -184,7 +185,7 @@ namespace proc {
 
   int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
     std::unique_lock lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing || managed_session.preparing_display) return 503;
+    if(managed_session.closing || managed_session.preparing_display || managed_session.close_recovery_pending) return 503;
 #ifdef LUMA_MANAGED_UI
     if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
     if(!launch_session->start_scope.empty()&&!managed_session.start_effects.enter(launch_session->start_scope))return 503;
@@ -288,6 +289,7 @@ namespace proc {
         // Try init driver again
         initVDisplayDriver();
       }
+      if(vDisplayDriverStatus!=VDISPLAY::DRIVER_STATUS::OK&&(config::video.headless_mode||launch_session->virtual_display||_app.virtual_display))return luma::start_failure::reject("driverUnavailable");
 
       if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
         // Try set the render adapter matching the capture adapter if user has specified one
@@ -689,7 +691,7 @@ namespace proc {
 
   int proc_t::running() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.preparing_display)return _app_id;
+    if(managed_session.preparing_display||managed_session.suppress_reaping())return _app_id;
 #ifndef _WIN32
     // On POSIX OSes, we must periodically wait for our children to avoid
     // them becoming zombies. This must be synchronized carefully with
@@ -746,6 +748,8 @@ namespace proc {
   }
 
   bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock) {
+    if(!luma::driver_gate::available())return luma::start_failure::reject("driverBusy");
+
     std::unique_lock lifecycle_lock(managed_session.mutex);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if(managed_session.preparing_display)return luma::start_failure::reject("displayLeaseBusy");
@@ -828,7 +832,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
         launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
         config::video.output_name=display_device::map_display_name(this->display_name);
 #ifdef LUMA_MANAGED_UI
-        if(!luma::display_guard::apply_session_dpi(render_width))return false;
+        if(!luma::display_guard::apply_session_dpi(render_width,render_height,launch_session->stream_options))return false;
 #endif
         _launch_session=launch_session;if(!place_adopted())return false;if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");prepared=true;return true;
       }
@@ -857,7 +861,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           if(exact){
             launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
             config::video.output_name=display_device::map_display_name(this->display_name);
-            if(!luma::display_guard::apply_session_dpi(render_width))return false;
+            if(!luma::display_guard::apply_session_dpi(render_width,render_height,launch_session->stream_options))return false;
             display_device::reset_persistence();_launch_session=launch_session;if(!place_adopted())return false;prepared=true;
             luma::display_guard::log("in-place mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(fps)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
             return true;
@@ -892,6 +896,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
         // Try init driver again
         initVDisplayDriver();
       }
+      if(vDisplayDriverStatus!=VDISPLAY::DRIVER_STATUS::OK&&(config::video.headless_mode||launch_session->virtual_display||_app.virtual_display))return luma::start_failure::reject("driverUnavailable");
 
       if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
         // Try set the render adapter matching the capture adapter if user has specified one
@@ -1049,7 +1054,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           (unsigned long long)path.targetInfo.refreshRate.Numerator*1000==(unsigned long long)hz*path.targetInfo.refreshRate.Denominator;
       }
       if(!verified)return luma::start_failure::reject("displayModeUnavailable");
-      if(!luma::display_guard::apply_session_dpi(render_width))return false;
+      if(!luma::display_guard::apply_session_dpi(render_width,render_height,launch_session->stream_options))return false;
       luma::display_guard::log("post-topology mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(hz)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
 #endif
     }
@@ -1258,6 +1263,32 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  std::shared_ptr<void> proc_t::detach_closed_session(const luma::display_owner& owner){
+    std::lock_guard lock(managed_session.mutex);auto state=managed_session.snapshot();
+    if(!owner.session_matches(state.session,state.app,state.owner)||!_launch_session||_launch_session->display_owner!=owner||virtual_display)return {};
+    struct held_processes {
+      boost::process::v1::child process;boost::process::v1::group group;
+      ~held_processes(){if(process.valid())process.detach();if(group.valid())group.detach();}
+    };
+    // Closing the Host or retiring an operation must never force-kill an
+    // unresolved game through its job handle. This is our exact per-game job.
+    if(_process_group.valid()){
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+      if(!QueryInformationJobObject((HANDLE)_process_group.native_handle(),JobObjectExtendedLimitInformation,&limits,sizeof(limits),nullptr))return {};
+      limits.BasicLimitInformation.LimitFlags&=~JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if(!SetInformationJobObject((HANDLE)_process_group.native_handle(),JobObjectExtendedLimitInformation,&limits,sizeof(limits)))return {};
+    }
+    auto held=std::make_shared<held_processes>();held->process=std::move(_process);held->group=std::move(_process_group);
+    _process=boost::process::v1::child{};_process_group=boost::process::v1::group{};
+    // Old prep undo commands have no PID/creation/exe fence; they are retired
+    // rather than executed against a later game. Display restoration is owned
+    // and verified separately by the guardian before this point.
+    _app_prep_it=_app_prep_begin;_pipe.reset();_adopted_game.clear();_adopted_scope={};
+    placebo=false;_app_id=-1;_app_name.clear();_app={};_app_prep_begin=_app.prep_cmds.begin();_app_prep_it=_app_prep_begin;display_name.clear();initial_display.clear();mode_changed_display.clear();_launch_session.reset();allow_client_commands=false;
+    if(_saved_input_config){config::input=*_saved_input_config;_saved_input_config.reset();}
+    managed_session.close_display_restored(owner.session,owner.client);managed_session.cleared();return held;
+  }
+
   bool proc_t::force_close_adopted_game(){
     std::lock_guard lock(managed_session.mutex);auto state=managed_session.snapshot();
     if(_adopted_game.empty())return true;
@@ -1271,6 +1302,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     const auto ending_owner=_launch_session?_launch_session->display_owner:luma::display_owner{};
 #endif
+    if(managed_session.close_recovery_pending){BOOST_LOG(warning)<<"Luma deferred destructive process cleanup until owned display recovery completes.";return;}
     managed_session.cleared();
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     // A disconnect/refresh/failure never closes an adopted game. Only the

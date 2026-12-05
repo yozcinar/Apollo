@@ -30,6 +30,7 @@ namespace rtsp_stream {
   struct launch_session_t {
     uint32_t id;
     luma::display_owner display_owner;
+    std::string stream_options;
     luma::start_intent::scope start_scope;
 
     crypto::aes_t gcm_key;
@@ -92,6 +93,7 @@ namespace rtsp_stream {
    * @brief Terminates all running streaming sessions.
    */
   void terminate_sessions();
+  bool prepare_close(const luma::display_owner& owner);
 
   /**
    * @brief Runs the RTSP server loop.

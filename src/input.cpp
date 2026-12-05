@@ -23,6 +23,7 @@ extern "C" {
 #include "config.h"
 #include "globals.h"
 #include "input.h"
+#include "luma_controller_policy.h"
 #include "logging.h"
 #include "platform/common.h"
 #include "thread_pool.h"
@@ -1678,6 +1679,10 @@ namespace input {
     platf_input = platf::input();
 
     return std::make_unique<deinit_t>();
+  }
+
+  const char* controller_readiness() {
+    return luma::controller_policy::reason(config::input.controller,bool(platf_input),platf_input&&!probe_gamepads());
   }
 
   bool probe_gamepads() {

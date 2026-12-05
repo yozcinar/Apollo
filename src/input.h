@@ -22,6 +22,7 @@ namespace input {
   [[nodiscard]] std::unique_ptr<platf::deinit_t> init();
 
   bool probe_gamepads();
+  const char* controller_readiness();
 
   std::shared_ptr<input_t> alloc(safe::mail_t mail);
 

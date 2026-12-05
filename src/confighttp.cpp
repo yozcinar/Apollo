@@ -25,6 +25,10 @@
 
 // local includes
 #include "config.h"
+#include "luma_driver_gate.h"
+#include "luma_session_lifecycle_v2.h"
+#include "input.h"
+#include "luma_stream_intent_v2.h"
 #include "confighttp.h"
 #include "crypto.h"
 #include "display_device.h"
@@ -758,6 +762,19 @@ namespace confighttp {
           auto finish=util::fail_guard([]{proc::managed_session.finish_end();});
           // Closing prevents execute/refresh from substituting another process.
           // Do not hold the mutex while joining stream threads (pause needs it).
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+          auto ending_owner=luma::display_guard::active_owner;
+          if(!rtsp_stream::prepare_close(ending_owner)){outcome="changed";break;}
+#endif
+          rtsp_stream::terminate_sessions();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+          auto ticket=luma::display_guard::pending_release();
+          if(!proc::proc.release_display(ending_owner)){
+            luma::display_guard::await_release(ticket,6000);
+            if(!proc::proc.release_display(ending_owner)){outcome="displayRestoreFailed";break;}
+          }
+#endif
+          proc::managed_session.close_display_restored(session,owner);
           if (!force && !proc::proc.close_gracefully()) { outcome="needsForce"; break; }
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
           if(force&&!proc::proc.force_close_adopted_game()){outcome="needsForce";break;}
@@ -1777,9 +1794,42 @@ namespace confighttp {
     server.resource["^/api/luma/display-modes$"]["GET"] = getLumaDisplayModes;
     server.resource["^/api/luma/display-settings$"]["GET"] = getLumaDisplaySettings;
     server.resource["^/api/luma/display-settings$"]["POST"] = setLumaDisplaySettings;
-    server.resource["^/api/luma/start/begin$"]["POST"] = [](auto response,auto request){scopedStartAction(response,request,"begin");};
-    server.resource["^/api/luma/start/cancel$"]["POST"] = [](auto response,auto request){scopedStartAction(response,request,"cancel");};
-    server.resource["^/api/luma/start/state$"]["POST"] = [](auto response,auto request){scopedStartAction(response,request,"state");};
+    server.resource["^/api/luma/maintenance/driver/v1/begin$"]["POST"] = [](resp_https_t response,req_https_t request){
+      if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+      try{const auto data=luma::stream_intent::unique_object(request->content.string());
+        if(data.size()!=2||data.at("schemaVersion")!=1||!luma::start_intent::canonical_uuid(data.at("operationID").get<std::string>()))throw std::invalid_argument("Invalid maintenance request");
+        std::lock_guard lock(proc::managed_session.mutex);const auto state=proc::managed_session.snapshot();auto starts=nvhttp::managed_start_journal();
+        const bool idle=state.session.empty()&&!proc::managed_session.preparing_display&&!proc::managed_session.closing&&!proc::managed_session.close_recovery_pending&&proc::managed_session.start_operation.empty()&&starts&&!starts->has_active()&&rtsp_stream::get_all_session_uuids().empty();
+        if(idle)luma::driver_gate::maintenance.store(true);
+        send_response(response,{{"schemaVersion",1},{"operationID",data.at("operationID")},{"outcome",idle?"admitted":"busy"}});
+      }catch(...){send_response(response,{{"schemaVersion",1},{"outcome","busy"}});}
+    };
+    server.resource["^/api/luma/games/snapshot/v2$"]["GET"] = [](resp_https_t response,req_https_t request){
+      if(!authenticate(response,request))return;
+      try{const auto arguments=request->parse_query_string();const auto found=arguments.find("engineCertificateFingerprint");if(found==arguments.end())throw std::invalid_argument("Missing fingerprint");send_response(response,luma::lifecycle::snapshot_json(found->second));}
+      catch(...){send_response(response,{{"schemaVersion",2},{"valid",false},{"errorCode","invalid"}});}
+    };
+    for(const std::string action:{"begin","state"})server.resource["^/api/luma/session/close/v2/"+action+"$"]["POST"]=[action](resp_https_t response,req_https_t request){
+      if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+      try{const auto raw=request->content.string();if(raw.size()>4096)throw std::invalid_argument("Oversized close");const auto data=luma::stream_intent::unique_object(raw);
+        const std::set<std::string> expected=action=="begin"?std::set<std::string>{"schemaVersion","engineCertificateFingerprint","operationID","sessionID","gameUUID","expectedRevision","observationEpoch","displayLeaseID","action"}:std::set<std::string>{"schemaVersion","engineCertificateFingerprint","operationID"};
+        if(!data.is_object()||data.size()!=expected.size()||data.at("schemaVersion")!=2)throw std::invalid_argument("Invalid close");for(const auto&key:expected)if(!data.contains(key))throw std::invalid_argument("Missing close field");
+        send_response(response,luma::lifecycle::service().action(data,action=="begin"));
+      }catch(...){send_response(response,{{"schemaVersion",2},{"errorCode","invalid"}});}
+    };
+    server.resource["^/api/luma/input-readiness/v1$"]["GET"] = [](resp_https_t response,req_https_t request){
+      if(!authenticate(response,request))return;
+      const std::string reason=input::controller_readiness();
+      send_response(response,{{"schemaVersion",1},{"controllersReady",reason=="ready"},{"reason",reason}});
+    };
+    for(const std::string action:{"begin","cancel","state"})server.resource["^/api/luma/start/v2/"+action+"$"]["POST"]=[action](resp_https_t response,req_https_t request){
+      if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+      try{const auto data=luma::stream_intent::parse(request->content.string(),action);auto result=nvhttp::managed_start_action(data,action);result["schemaVersion"]=2;send_response(response,result);}
+      catch(const std::exception&){send_response(response,{{"schemaVersion",2},{"errorCode","invalid"}});}
+    };
+    server.resource["^/api/luma/start/begin$"]["POST"] = [](resp_https_t response,req_https_t request){scopedStartAction(response,request,"begin");};
+    server.resource["^/api/luma/start/cancel$"]["POST"] = [](resp_https_t response,req_https_t request){scopedStartAction(response,request,"cancel");};
+    server.resource["^/api/luma/start/state$"]["POST"] = [](resp_https_t response,req_https_t request){scopedStartAction(response,request,"state");};
     server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
     server.resource["^/api/luma/session/display/release$"]["POST"] = releaseLumaDisplay;
     server.resource["^/api/luma/session/end$"]["POST"] = endLumaSession;

@@ -32,6 +32,7 @@ extern "C" {
 #include "stream.h"
 #include "sync.h"
 #include "video.h"
+#include "luma_stream_intent_v2.h"
 
 namespace asio = boost::asio;
 
@@ -550,6 +551,12 @@ namespace rtsp_stream {
      * clear(false);
      * @examples_end
      */
+    bool prepare_close(const luma::display_owner&owner){
+      auto slots=_session_slots.lock();
+      for(const auto&slot:*_session_slots)if(slot&&!stream::session::display_owner_matches(*slot,owner))return false;
+      for(const auto&slot:*_session_slots)if(slot&&!stream::session::retire_close_undo(*slot,owner))return false;
+      return true;
+    }
     void clear(bool all = true) {
       std::vector<std::shared_ptr<stream::session_t>> drained;
       {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return all||stream::session::state(*slot)==stream::session::state_e::STOPPING;});}
@@ -674,6 +681,8 @@ namespace rtsp_stream {
   std::list<std::string> get_all_session_uuids() {
     return server.get_all_session_uuids();
   }
+
+  bool prepare_close(const luma::display_owner&owner){return server.prepare_close(owner);}
 
   void terminate_sessions() {
     server.clear(true);
@@ -1050,6 +1059,7 @@ namespace rtsp_stream {
       }
 
       config.monitor.input_only = session.input_only;
+      if(!session.stream_options.empty())config.monitor.luma_preset_tier=luma::stream_intent::tier(nlohmann::json::parse(session.stream_options).value("streamMode","balanced"));
 
       configuredBitrateKbps = util::from_view(args.at("x-ml-video.configuredBitrateKbps"sv));
 

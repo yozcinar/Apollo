@@ -12,6 +12,7 @@
 
 // local includes
 #include "audio.h"
+#include "luma_display_owner.h"
 #include "crypto.h"
 #include "video.h"
 #include "luma_start_admission.h"
@@ -60,6 +61,8 @@ namespace stream {
     void stop(session_t &session);
     void graceful_stop(session_t& session);
     void join(session_t &session);
+    bool display_owner_matches(const session_t&session,const luma::display_owner&owner);
+    bool retire_close_undo(session_t&session,const luma::display_owner&owner);
     state_e state(session_t &session);
     inline bool send(session_t& session, const std::string_view &payload);
   }  // namespace session

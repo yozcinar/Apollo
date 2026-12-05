@@ -30,6 +30,7 @@ extern "C" {
 #include "platform/common.h"
 #include "sync.h"
 #include "video.h"
+#include "luma_stream_intent_v2.h"
 
 #ifdef _WIN32
   #include "platform/windows/virtual_display.h"
@@ -1798,6 +1799,12 @@ namespace video {
       // Allow the encoding device a final opportunity to set/unset or override any options
       encode_device->init_codec_options(ctx.get(), &options);
 
+      const int tier=config.luma_preset_tier;
+      if(video_format.name.find("nvenc")!=std::string::npos)av_dict_set(&options,"preset",(std::string("p")+std::to_string(luma::stream_intent::nvenc_preset(tier))).c_str(),0);
+      else if(video_format.name.find("qsv")!=std::string::npos)av_dict_set_int(&options,"preset",luma::stream_intent::qsv_preset(tier),0);
+      else if(video_format.name.find("amf")!=std::string::npos)av_dict_set(&options,"quality",luma::stream_intent::amd_preset(tier).c_str(),0);
+      else if(video_format.name.find("libsvtav1")!=std::string::npos)av_dict_set_int(&options,"preset",luma::stream_intent::svt_preset(tier),0);
+      else if(video_format.name.find("libx264")!=std::string::npos||video_format.name.find("libx265")!=std::string::npos)av_dict_set(&options,"preset",luma::stream_intent::software_preset(tier).c_str(),0);
       if (auto status = avcodec_open2(ctx.get(), codec, &options)) {
         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
 

@@ -22,6 +22,7 @@
 
 // local includes
 #include "config.h"
+#include "luma_driver_gate.h"
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -1173,6 +1174,7 @@ namespace nvhttp {
     return !unknown_start_effects_overflow&&!unknown_start_effects.count(owner.client+owner.operation);
   }
   bool managed_start_allowed(const luma::start_intent::scope& scope,const std::string& legacy_client) {
+    if(!luma::driver_gate::available())return false;
     auto journal=managed_start_journal();
     if(scope.empty())return journal&&!legacy_client.empty()&&luma::start_intent::legacy_effect(*journal,legacy_client);
     if(!journal||!luma::start_intent::owned_effect(*journal,scope)||!start_effects_known(scope))return false;
@@ -1309,12 +1311,14 @@ namespace nvhttp {
     const auto operation=data.at("operationID").get<std::string>();
     if(!luma::start_intent::canonical_uuid(operation))return failure("invalid");
     luma::start_intent::result result;
+    if(action=="begin"&&!luma::driver_gate::available())return failure("driverBusy");
     if(action=="state")result=journal->query(*client,operation);
     else if(action=="cancel")result=journal->cancel(*client,operation,data.at("expectedStartRevision").get<std::int32_t>());
     else {
       luma::start_intent::request q{*client,operation,data.at("expectedStartRevision").get<std::int32_t>(),
         data.at("kind").get<std::string>(),data.at("appID").get<std::string>(),
         data.at("expectedSessionID").get<std::string>(),data.at("expectedAppUUID").get<std::string>()};
+      q.stream_options=data.value("normalizedOptions",std::string{});
       const auto& apps=proc::proc.get_apps();
       const auto app=std::find_if(apps.begin(),apps.end(),[&](const auto& app){return app.id==q.app_id;});
       if(app==apps.end()||q.app_id==std::to_string(proc::input_only_app_id)||q.app_id==std::to_string(proc::terminate_app_id))return failure("invalid");
@@ -1486,11 +1490,12 @@ namespace nvhttp {
     if(!intent||intent->kind!=kind||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
     std::unique_lock lifecycle(proc::managed_session.mutex);
     auto current=proc::managed_session.snapshot();
-    if(proc::managed_session.closing||proc::managed_session.preparing_display||!proc::managed_session.start_operation.empty()){error="busy";return false;}
+    if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||!proc::managed_session.start_operation.empty()){error="busy";return false;}
     if(!current.session.empty()&&(current.owner!=cert->uuid||current.app!=app_uuid)){error="sessionChanged";return false;}
     if(kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
     auto session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
     launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
+    launch->stream_options=intent->stream_options;
     if(!proc::managed_session.start_effects.reserve(launch->start_scope)){error="busy";return false;}
     proc::managed_session.start_operation=op;
     lifecycle.unlock();
@@ -1556,6 +1561,9 @@ namespace nvhttp {
 #endif
 
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+#ifdef LUMA_MANAGED_UI
+    if(!luma::driver_gate::available()){boost::property_tree::ptree unavailable;unavailable.put("root.<xmlattr>.status_code",503);unavailable.put("root.<xmlattr>.luma_error_code","driverBusy");std::ostringstream bytes;boost::property_tree::write_xml(bytes,unavailable);response->write(bytes.str());response->close_connection_after_response=true;return;}
+#endif
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;

@@ -55,6 +55,7 @@ struct request {
   std::string client, operation;
   std::int32_t expected = 0;
   std::string kind, app_id, expected_session, expected_app;
+  std::string stream_options {};
 };
 struct result {
   std::string boot, operation, outcome = "unknown", state = "unknown", cleanup = "none",
@@ -146,7 +147,7 @@ class journal {
     return false;
   }
   static std::string encode(const table &rows) {
-    std::string out = "LUMA-START-1\n";
+    std::string out = "LUMA-START-2\n";
     put(out, std::uint32_t(rows.size()));
     for (const auto &pair : rows) {
       put(out, pair.first);
@@ -162,6 +163,7 @@ class journal {
         put(out, e.intent.app_id);
         put(out, e.intent.expected_session);
         put(out, e.intent.expected_app);
+        put(out, e.intent.stream_options);
         put(out, e.stream);
         put(out, r.session);
         put(out, r.app);
@@ -179,7 +181,8 @@ class journal {
   }
   static bool decode(const std::string &in, table &rows) {
     const std::string magic = "LUMA-START-1\n";
-    if (in.size() > disk_limit || in.compare(0, magic.size(), magic) != 0)
+    const bool v2=in.compare(0,magic.size(),"LUMA-START-2\n")==0;
+    if (in.size() > disk_limit || (!v2&&in.compare(0, magic.size(), magic) != 0))
       return false;
     std::size_t p = magic.size();
     std::uint32_t count;
@@ -206,6 +209,7 @@ class journal {
             !ids.insert(e.intent.operation).second || !get(in, p, expected) ||
             expected >= 2147483647 || !get(in, p, e.intent.kind) || !get(in, p, e.intent.app_id) ||
             !get(in, p, e.intent.expected_session) || !get(in, p, e.intent.expected_app) ||
+            (v2&&!get(in,p,e.intent.stream_options,2048)) ||
             !get(in, p, e.stream) || !get(in, p, r.session) || !get(in, p, r.app) ||
             !get(in, p, r.lease) || !get(in, p, r.state) || !get(in, p, r.cleanup) ||
             !get(in, p, r.error) || !get(in, p, rev) || rev == 0 || rev > cursor ||
@@ -515,7 +519,7 @@ public:
           return current(*e, c.cursor);
         if (e->intent.kind != q.kind || e->intent.app_id != q.app_id ||
             e->intent.expected_session != q.expected_session ||
-            e->intent.expected_app != q.expected_app)
+            e->intent.expected_app != q.expected_app || e->intent.stream_options != q.stream_options)
           return rejected(q.operation, "operationChanged", c.cursor);
         return current(*e, c.cursor);
       }

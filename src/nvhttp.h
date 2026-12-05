@@ -226,6 +226,7 @@ namespace nvhttp {
    */
 #ifdef LUMA_MANAGED_UI
   std::shared_ptr<luma::start_intent::journal> managed_start_journal();
+  std::optional<std::string> managed_start_owner(const std::string& fingerprint,bool launch_permission);
   bool managed_start_allowed(const luma::start_intent::scope&,const std::string& legacy_client={});
   void managed_start_effect_unknown(const luma::start_intent::scope&);
   bool mark_start_streaming(const luma::start_intent::scope&);

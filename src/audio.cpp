@@ -10,6 +10,7 @@
 
 // local includes
 #include "audio.h"
+#include "luma_audio_diagnostics.h"
 #include "config.h"
 #include "globals.h"
 #include "logging.h"
@@ -122,6 +123,8 @@ namespace audio {
         return;
       }
 
+      const auto count=++luma::audio_diagnostics::encoded;
+      if(luma::audio_diagnostics::report(count))BOOST_LOG(info)<<"Luma audio stage=encode cumulative_frames="<<count<<" frame_bytes="<<bytes;
       packet.fake_resize(bytes);
       packets->raise(channel_data, std::move(packet));
     }
@@ -228,6 +231,7 @@ namespace audio {
         case platf::capture_e::ok:
           break;
         case platf::capture_e::timeout:
+          {const auto count=++luma::audio_diagnostics::timeouts;if(luma::audio_diagnostics::report(count))BOOST_LOG(info)<<"Luma audio stage=capture cumulative_timeouts="<<count;}
           continue;
         case platf::capture_e::reinit:
           if (config::audio.auto_capture) {
@@ -246,6 +250,9 @@ namespace audio {
           return;
       }
 
+      const auto count=++luma::audio_diagnostics::captured;
+      if(std::any_of(sample_buffer.begin(),sample_buffer.end(),[](float sample){return sample>0.0000001f||sample< -0.0000001f;}))++luma::audio_diagnostics::non_silent;
+      if(luma::audio_diagnostics::report(count))BOOST_LOG(info)<<"Luma audio stage=capture cumulative_frames="<<count<<" cumulative_non_silent="<<luma::audio_diagnostics::non_silent.load();
       samples->raise(std::move(sample_buffer));
     }
   }

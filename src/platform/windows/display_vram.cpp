@@ -28,6 +28,7 @@ extern "C" {
 #include "src/nvenc/nvenc_d3d11_on_cuda.h"
 #include "src/nvenc/nvenc_utils.h"
 #include "src/video.h"
+#include "src/luma_stream_intent_v2.h"
 
 #if !defined(SUNSHINE_SHADERS_DIR)  // for testing this needs to be defined in cmake as we don't do an install
   #define SUNSHINE_SHADERS_DIR SUNSHINE_ASSETS_DIR "/shaders/directx"
@@ -1079,7 +1080,9 @@ namespace platf::dxgi {
       }
 
       auto nvenc_colorspace = nvenc::nvenc_colorspace_from_sunshine_colorspace(colorspace);
-      if (!nvenc_d3d->create_encoder(config::video.nv, client_config, nvenc_colorspace, buffer_format)) {
+      auto session_nv=config::video.nv;
+      session_nv.quality_preset=luma::stream_intent::nvenc_preset(client_config.luma_preset_tier);
+      if (!nvenc_d3d->create_encoder(session_nv, client_config, nvenc_colorspace, buffer_format)) {
         return false;
       }
 

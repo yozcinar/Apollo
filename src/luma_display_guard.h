@@ -16,6 +16,9 @@
 #include "luma_display_recovery.h"
 #include "luma_start_failure.h"
 #include "config.h"
+#include "luma_stream_intent_v2.h"
+#include "luma_display_modes.h"
+#include "httpcommon.h"
 #include "luma_display_owner.h"
 #include "platform/windows/virtual_display.h"
 
@@ -181,9 +184,11 @@ inline display_recovery::target_presence owned_target_presence(const json&lease)
  }
  return display_recovery::target_presence::unknown;
 }
+inline void remember_user_dpi(json&lease,const topology&active);
 inline display_recovery::dpi_result restore_session_dpi(json&lease,const topology&active){
  using namespace display_recovery;
  if(!lease.contains("dpi")||!lease["dpi"].value("dirty",false))return dpi_result::not_required;
+ remember_user_dpi(lease,active);
  const auto previous=lease["dpi"].at("previousPercent").get<int>();
  if(std::find(std::begin(dpi_scales),std::end(dpi_scales),previous)==std::end(dpi_scales))return dpi_result::pending;
  auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
@@ -322,24 +327,56 @@ inline bool launch(){
  CloseHandle(info.hThread);child.reset(info.hProcess);HANDLE waits[]={ready_event.value,child.value};return WaitForMultipleObjects(2,waits,FALSE,2000)==WAIT_OBJECT_0;
 }
 inline bool owns_current_lease(){return !active_token.empty()&&current(active_token);}
-inline bool apply_session_dpi(int width){try{
- const int percent=width==1512?100:width==2268?150:width==3024?200:0;if(!percent)return true;
+inline fs::path dpi_preferences_file(){return root()/L"config"/L"dpi-preferences-v2.json";}
+inline json dpi_preferences(){auto path=dpi_preferences_file();if(!fs::exists(path))return json::object();if(fs::file_size(path)>65536)throw std::runtime_error("DPI preference file too large");std::ifstream f(path);auto value=json::parse(f);if(!value.is_object())throw std::runtime_error("DPI preference format invalid");return value;}
+inline void remember_user_dpi(json&lease,const topology&active){
+ if(!lease.contains("dpi")||!lease["dpi"].contains("preferenceKey")||!stream_intent::capture_user_dpi(lease["dpi"].value("applied",false),lease["dpi"].value("userObservationAllowed",false),lease["dpi"].value("preferenceCaptured",false)))return;
+ auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
+ if(path==active.paths.end()||!dpi_source_safe(*path,active,lease))return;
+ dpi_get_packet value{};if(!dpi_read(*path,value))return;
+ const int current_percent=dpi_percent(value);
+ if(current_percent==lease["dpi"].value("requestedPercent",0)){lease["dpi"]["preferenceCaptured"]=true;write(lease);return;}
+ auto preferences=dpi_preferences();const auto key=lease["dpi"]["preferenceKey"].get<std::string>();
+ if(preferences.size()>=256&&!preferences.contains(key))return;
+ preferences[key]=current_percent;
+ auto file=dpi_preferences_file(),temporary=file;temporary+=L".tmp";
+ {std::ofstream output(temporary,std::ios::trunc);output<<preferences.dump();output.flush();if(!output)return;}
+ if(!MoveFileExW(temporary.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("DPI preference could not be saved");
+ lease["dpi"]["preferenceCaptured"]=true;write(lease);
+}
+inline bool apply_session_dpi(int width,int height=0,const std::string&options={}){try{
  if(!owns_current_lease())return start_failure::reject("displayScaleUnavailable");
  lease_gate operation(active_token);if(!operation.locked||!owns_current_lease())return start_failure::reject("displayRestorePending");
  auto lease=read();auto active=query();auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
  if(path==active.paths.end()||!dpi_source_safe(*path,active,lease))return start_failure::reject("displayScaleUnavailable");
  dpi_get_packet before{};if(!dpi_read(*path,before))return start_failure::reject("displayScaleUnavailable");
- if(dpi_percent(before)==percent){log("owned virtual DPI already correct "+std::to_string(percent));return true;}
+ int percent=width==1512?100:width==2268?150:width==3024?200:width==2560&&height==1664?175:0;
+ std::string key;auto intent=options.empty()?json::object():json::parse(options);
+ if(intent.contains("displayContext")){
+  const auto&context=intent.at("displayContext");
+  if(context.at("pixelWidth")!=width||context.at("pixelHeight")!=height)return start_failure::reject("displayScaleUnavailable");
+  percent=stream_intent::nearest_dpi(width,context.at("visibleWidthMilliPoints").get<std::uint64_t>(),0,11);
+  auto stamp=display_modes::driver_stamp();if(stamp.empty())return start_failure::reject("displayScaleUnavailable");
+  wchar_t computer[256]{};DWORD length=256;if(!GetComputerNameW(computer,&length))return start_failure::reject("displayScaleUnavailable");
+  // Host machine+driver+authenticated paired client+screen+pixel dimensions.
+  key=json::array({http::unique_id,stamp,active_owner.client,context.at("macScreenID"),width,height}).dump();
+  auto preferences=dpi_preferences();if(preferences.contains(key)&&preferences[key].is_number_integer())percent=preferences[key].get<int>();
+ }
+ if(!percent)return true;
+ // Index range comes from this exact driver's per-source readback.
+ const int desired=percent;int selected=0,distance=10000;
+ for(int i=0;i<(int)std::size(dpi_scales);i++){const int relative=i+before.minimum;if(relative<before.minimum||relative>before.maximum)continue;const int d=std::abs(dpi_scales[i]-desired);if(d<distance){selected=dpi_scales[i];distance=d;}}
+ if(!selected)return start_failure::reject("displayScaleUnavailable");percent=selected;
  if(!lease.contains("dpi")||!lease["dpi"].value("dirty",false))lease["dpi"]={{"previousPercent",dpi_percent(before)},{"dirty",true}};
- lease["dpi"]["requestedPercent"]=percent;write(lease); // durable intent before the first scaling mutation
- if(!dpi_write_percent(*path,percent))return start_failure::reject("displayScaleUnavailable");
- log("owned virtual DPI verified "+std::to_string(percent)+" width="+std::to_string(width));return true;
+ lease["dpi"]["requestedPercent"]=percent;lease["dpi"]["applied"]=false;lease["dpi"]["userObservationAllowed"]=false;lease["dpi"]["preferenceCaptured"]=false;if(!key.empty())lease["dpi"]["preferenceKey"]=key;write(lease);
+ if(dpi_percent(before)!=percent&&!dpi_write_percent(*path,percent))return start_failure::reject("displayScaleUnavailable");
+ lease["dpi"]["applied"]=true;write(lease);log("owned virtual DPI verified "+std::to_string(percent));return true;
  }catch(const std::exception&e){log(std::string("owned virtual DPI unavailable: ")+e.what());return start_failure::reject("displayScaleUnavailable");}}
 
 inline bool set_streaming(bool active,const luma::display_owner&owner){
  if(!owns_current_lease()||!matches_owner(owner)){log("ignored stale stream transition session="+owner.session+" stream="+owner.stream);return false;}
  if(active&&release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return false;
- if(active){heartbeat(owner);if(streaming_event.value)SetEvent(streaming_event.value);log("stream started session="+owner.session+" stream="+owner.stream+" lease="+active_token);}
+ if(active){try{lease_gate gate(active_token);if(!gate.locked||!owns_current_lease()||!matches_owner(owner))return false;auto lease=read();if(lease.contains("dpi")){lease["dpi"]["userObservationAllowed"]=true;write(lease);}}catch(const std::exception&e){log(std::string("DPI stream observation unavailable: ")+e.what());return false;}heartbeat(owner);if(streaming_event.value)SetEvent(streaming_event.value);log("stream started session="+owner.session+" stream="+owner.stream+" lease="+active_token);}
  else {if(streaming_event.value)ResetEvent(streaming_event.value);if(disconnected_event.value)SetEvent(disconnected_event.value);log("stream stopped session="+owner.session+" stream="+owner.stream+" lease="+active_token);}
  return true;
 }
@@ -400,6 +437,7 @@ inline bool finish(const luma::display_owner&owner){
  if(active_token.empty())return true;
  if(!current(active_token)){if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return false;active_token.clear();return true;}
  if(!release_event.value)return false;
+ try{lease_gate gate(active_token);if(!gate.locked||!current(active_token))return false;if(WaitForSingleObject(release_event.value,0)!=WAIT_OBJECT_0){auto lease=read();remember_user_dpi(lease,query());}}catch(const std::exception&e){log(std::string("DPI preference readback unavailable: ")+e.what());}
  SetEvent(release_event.value);
  // Never block a lifecycle lock. API/preparation callers can wait outside it.
  if(!child.value||WaitForSingleObject(child.value,0)!=WAIT_OBJECT_0)return false;

@@ -32,6 +32,7 @@ extern "C" {
 #include "process.h"
 #include "luma_display_guard.h"
 #include "stream.h"
+#include "luma_audio_diagnostics.h"
 #include "sync.h"
 #include "system_tray.h"
 #include "thread_safe.h"
@@ -361,6 +362,7 @@ namespace stream {
     std::shared_ptr<input::input_t> input;
 
     std::thread audioThread;
+    std::atomic<bool> close_undo_retired{false};
     std::thread videoThread;
 
     std::chrono::steady_clock::time_point pingTimeout;
@@ -1722,6 +1724,7 @@ namespace stream {
           session->localAddress,
         };
         platf::send(send_info);
+        const auto count=++luma::audio_diagnostics::sent;if(luma::audio_diagnostics::report(count))BOOST_LOG(info)<<"Luma audio stage=udp_emit cumulative_datagrams="<<count<<" destination_port="<<session->audio.peer.port();
 
         auto &fec_packet = session->audio.fec_packet;
         // initialize the FEC header at the beginning of the FEC block
@@ -1937,7 +1940,9 @@ namespace stream {
     while_starting_do_nothing(session->state);
 
     auto ref = broadcast.ref();
+    BOOST_LOG(info)<<"Luma audio stage=await_udp_ping";
     auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, config::stream.ping_timeout);
+    BOOST_LOG(info)<<"Luma audio stage=udp_ping_result error="<<bool(error)<<" destination_port="<<session->audio.peer.port();
     if (error < 0) {
       return;
     }
@@ -2079,6 +2084,9 @@ namespace stream {
       session.controlEnd.raise(true);
     }
 
+    bool display_owner_matches(const session_t&session,const luma::display_owner&owner){return session.display_owner==owner;}
+    bool retire_close_undo(session_t&session,const luma::display_owner&owner){if(session.display_owner!=owner)return false;session.close_undo_retired.store(true);return true;}
+
     void join(session_t &session) {
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
@@ -2104,7 +2112,7 @@ namespace stream {
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
 
-      if (!session.undo_cmds.empty()) {
+      if (!session.undo_cmds.empty()&&!session.close_undo_retired.load()) {
         auto exec_thread = std::thread([cmd_list = session.undo_cmds]{
           for (auto &cmd : cmd_list) {
             std::error_code ec;

@@ -68,6 +68,7 @@ namespace video {
 
     int encodingFramerate; // Requested display framerate
     bool input_only;
+    int luma_preset_tier=1;
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);
