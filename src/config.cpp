@@ -377,6 +377,9 @@ namespace config {
 #define _CONVERT_(x) _CONVERT_2_ARG_(x, x)
       _CONVERT_(disabled);
       _CONVERT_2_ARG_(auto, automatic);
+#ifdef LUMA_MANAGED_UI
+      _CONVERT_2_ARG_(automatic, automatic); // Compatibility with Luma display-policy v1 files.
+#endif
       _CONVERT_(manual);
 #undef _CONVERT_
 #undef _CONVERT_2_ARG_
@@ -390,6 +393,9 @@ namespace config {
 #define _CONVERT_(x) _CONVERT_2_ARG_(x, x)
       _CONVERT_(disabled);
       _CONVERT_2_ARG_(auto, automatic);
+#ifdef LUMA_MANAGED_UI
+      _CONVERT_2_ARG_(automatic, automatic); // Compatibility with Luma display-policy v1 files.
+#endif
       _CONVERT_(manual);
 #undef _CONVERT_
 #undef _CONVERT_2_ARG_
@@ -403,6 +409,9 @@ namespace config {
 #define _CONVERT_(x) _CONVERT_2_ARG_(x, x)
       _CONVERT_(disabled);
       _CONVERT_2_ARG_(auto, automatic);
+#ifdef LUMA_MANAGED_UI
+      _CONVERT_2_ARG_(automatic, automatic); // Compatibility with Luma display-policy v1 files.
+#endif
 #undef _CONVERT_
 #undef _CONVERT_2_ARG_
       return video_t::dd_t::hdr_option_e::disabled;  // Default to this if value is invalid
