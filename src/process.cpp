@@ -629,6 +629,8 @@ namespace proc {
     if(managed_session.preparing_display)return luma::start_failure::reject("displayLeaseBusy");
     auto complete_release=[&](){
       if(release_display())return true;
+      bool recovery_failed=luma::display_guard::recovery_failed();
+      luma::display_guard::retry_recovery();
       auto expected=managed_session.snapshot();bool expected_release=managed_session.release_display;auto ticket=luma::display_guard::pending_release();
       managed_session.preparing_display=true;
       lifecycle_lock.unlock();if(outer_lock)outer_lock->unlock();
@@ -637,7 +639,7 @@ namespace proc {
       managed_session.preparing_display=false;
       auto now=managed_session.snapshot();
       if(now.session!=expected.session||now.app!=expected.app||now.owner!=expected.owner||managed_session.release_display!=expected_release)return luma::start_failure::reject("displayLeaseBusy");
-      if(!release_display())return luma::start_failure::reject("displayRestorePending");
+      if(!release_display())return luma::start_failure::reject(recovery_failed||luma::display_guard::recovery_failed()?"displayRestoreFailed":"displayRestorePending");
       return true;
     };
     if(luma::display_guard::release_pending()&&!complete_release())return false;

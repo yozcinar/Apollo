@@ -272,7 +272,13 @@ inline std::shared_ptr<release_ticket> pending_release(){
 }
 // Only called after the session lifecycle lock (including outer execute lock)
 // is released. A duplicate handle remains valid if another cleanup closes child.
-inline void await_release(const std::shared_ptr<release_ticket>&ticket,DWORD timeout){if(ticket&&ticket->process.value)WaitForSingleObject(ticket->process.value,timeout);}
+inline void await_release(const std::shared_ptr<release_ticket>&ticket,DWORD timeout){
+ if(!ticket)return;auto deadline=GetTickCount64()+timeout;
+ if(ticket->process.value)WaitForSingleObject(ticket->process.value,timeout);
+ // A restarted recovery belongs to the same lease, but not the old exited
+ // child handle. Wait for lease completion too, outside lifecycle locks.
+ while(!ticket->token.empty()&&current(ticket->token)&&GetTickCount64()<deadline)Sleep(25);
+}
 inline bool release_pending(){return owns_current_lease()&&release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0;}
 inline bool finish(){
  if(active_token.empty()||!current(active_token)){active_token.clear();return true;}
