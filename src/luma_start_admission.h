@@ -41,4 +41,53 @@ inline bool same_scope(const scope &a, const scope &b) {
   return !a.empty() && a.operation == b.operation && a.client == b.client &&
          a.session == b.session && a.app == b.app && a.stream == b.stream;
 }
+// Used by the real native scheduler hook. Only one bounded set of futures is
+// retained; polling never waits for durable I/O or runs a callback on the writer.
+class expiry_sweep {
+  struct item { request intent; std::shared_future<result> future; };
+  std::vector<item> pending_;
+public:
+  std::size_t pending() const { return pending_.size(); }
+  std::vector<request> tick(journal &journal,
+      std::chrono::steady_clock::time_point now=std::chrono::steady_clock::now()) {
+    std::vector<request> complete;
+    for(auto it=pending_.begin();it!=pending_.end();) {
+      if(it->future.wait_for(std::chrono::seconds(0))!=std::future_status::ready) { ++it;continue; }
+      const auto value=it->future.get();
+      if(value.cancellation_requested) complete.push_back(it->intent);
+      it=pending_.erase(it);
+    }
+    // Failed/full admissions leave deadlines pending for the next tick; there
+    // is no retry loop or task-per-operation allocation on the shared scheduler.
+    if(pending_.empty())
+      for(const auto &intent:journal.expired(now))
+        pending_.push_back({intent,journal.cancel_async(intent.client,intent.operation,intent.expected,"expired")});
+    return complete;
+  }
+};
+// Caller holds the native lifecycle mutex. Withdrawal is sticky until an exact
+// terminal release; a delayed HTTP worker cannot re-enter effects afterwards.
+class effect_reservation {
+  enum class phase { empty, reserved, entered, withdrawn };
+  scope owner_;
+  phase phase_ = phase::empty;
+public:
+  bool reserve(const scope &owner) {
+    if (owner.empty() || phase_ != phase::empty) return false;
+    owner_ = owner; phase_ = phase::reserved; return true;
+  }
+  bool enter(const scope &owner) {
+    if (!same_scope(owner_, owner) || phase_ == phase::withdrawn) return false;
+    if (phase_ != phase::reserved && phase_ != phase::entered) return false;
+    phase_ = phase::entered; return true;
+  }
+  bool withdraw_before_effects(const scope &owner) {
+    if (!same_scope(owner_, owner) ||
+        (phase_ != phase::reserved && phase_ != phase::withdrawn)) return false;
+    phase_ = phase::withdrawn; return true;
+  }
+  void release_terminal(const scope &owner) {
+    if (same_scope(owner_, owner)) { owner_ = {}; phase_ = phase::empty; }
+  }
+};
 } // namespace luma::start_intent

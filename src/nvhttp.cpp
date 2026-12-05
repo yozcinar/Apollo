@@ -1194,6 +1194,23 @@ namespace nvhttp {
     std::set<std::string> pending;bool stopping=false;std::thread worker;
     static void drain(const luma::start_intent::scope& owner) {
       auto journal=managed_start_journal();if(!journal)return;
+      bool no_effects=false,preserved_before_effects=false;
+      {
+        std::unique_lock<std::recursive_mutex> lifecycle(proc::managed_session.mutex,std::defer_lock);
+        const auto deadline=std::chrono::steady_clock::now()+5s;
+        while(!lifecycle.try_lock()){if(std::chrono::steady_clock::now()>=deadline){(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}std::this_thread::sleep_for(25ms);}
+        no_effects=proc::managed_session.start_effects.withdraw_before_effects(owner);
+        preserved_before_effects=!proc::proc.get_running_app_uuid().empty();
+      }
+      if(no_effects){
+        auto result=journal->finish_no_effects(owner.client,owner.operation,owner.session,owner.app,owner.stream,preserved_before_effects);
+        if(result.state=="cancelled"&&result.cleanup=="none"){
+          std::lock_guard lifecycle(proc::managed_session.mutex);
+          proc::managed_session.start_effects.release_terminal(owner);
+          if(proc::managed_session.start_operation==owner.operation)proc::managed_session.start_operation.clear();
+        }
+        return;
+      }
       if(!rtsp_stream::cancel_start(owner)){(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}
       if(!start_effects_known(owner)){(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}
       bool verified=false,game_preserved=false;std::string reason="recoveryPending";
@@ -1240,7 +1257,7 @@ namespace nvhttp {
           }catch(...){reason="displayRestoreFailed";}
         }
 #endif
-        if(verified&&proc::managed_session.start_operation==owner.operation)proc::managed_session.start_operation.clear();
+        if(verified&&proc::managed_session.start_operation==owner.operation){proc::managed_session.start_operation.clear();proc::managed_session.start_effects.release_terminal(owner);}
       }
       (void)journal->finish(owner.client,owner.operation,verified,game_preserved,reason);
     }
@@ -1253,8 +1270,20 @@ namespace nvhttp {
   void queue_start_cleanup(const std::string& client,const std::string& operation) {
     auto journal=managed_start_journal();auto cleanup=start_cleanup.load();if(!journal||!cleanup)return;
     const auto state=journal->query(client,operation);const auto stream=journal->stream_for(client,operation);
-    if(!state.cancellation_requested||state.session.empty()||!stream)return;
+    if(!state.cancellation_requested||state.state=="cancelled"||state.session.empty()||!stream)return;
     (void)cleanup->enqueue({operation,client,state.session,state.app,*stream});
+  }
+  // One scheduled sweep at a time. Disk/CAS runs on the bounded journal writer;
+  // no lifecycle/RTSP/display lock is held, and cleanup has its own worker.
+  void schedule_start_expiry(std::weak_ptr<luma::start_intent::journal> weak,
+      std::shared_ptr<luma::start_intent::expiry_sweep> sweep=std::make_shared<luma::start_intent::expiry_sweep>()) {
+    task_pool.pushDelayed([weak,sweep]{
+      auto journal=weak.lock();if(!journal||managed_start_journal()!=journal)return;
+      for(const auto& intent:sweep->tick(*journal)){
+        queue_start_cleanup(intent.client,intent.operation);
+      }
+      schedule_start_expiry(weak,sweep);
+    },250ms);
   }
   bool mark_start_streaming(const luma::start_intent::scope& owner){
     if(owner.empty())return true;auto journal=managed_start_journal();if(!journal)return false;
@@ -1462,6 +1491,7 @@ namespace nvhttp {
     if(kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
     auto session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
     launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
+    if(!proc::managed_session.start_effects.reserve(launch->start_scope)){error="busy";return false;}
     proc::managed_session.start_operation=op;
     lifecycle.unlock();
     // Persist immutable session/app/client/stream before any display or command.
@@ -1469,16 +1499,44 @@ namespace nvhttp {
     lifecycle.lock();auto now=proc::managed_session.snapshot();
     if(claimed.outcome!="accepted"||proc::managed_session.start_operation!=op||
        now.session!=current.session||now.app!=current.app||now.owner!=current.owner||!managed_start_allowed(launch->start_scope)){
-      if(proc::managed_session.start_operation==op)proc::managed_session.start_operation.clear();
-      error=claimed.error=="none"?"sessionChanged":claimed.error;return false;
+      // Keep the withdrawn reservation until durable terminality. Clearing its
+      // string alone would allow a delayed effect worker to enter afterwards.
+      const bool no_effects=proc::managed_session.start_effects.withdraw_before_effects(launch->start_scope);
+      const bool preserved_before_effects=!proc::proc.get_running_app_uuid().empty();
+      lifecycle.unlock();
+      const auto cancelled=journal->cancel(cert->uuid,op,intent->expected);
+      if(no_effects){
+        const auto done=cancelled.state=="cancelled"&&cancelled.cleanup=="none"?cancelled:
+          journal->finish_no_effects(cert->uuid,op,session,app_uuid,std::to_string(launch->id),preserved_before_effects);
+        if(done.state=="cancelled"&&done.cleanup=="none"){
+          lifecycle.lock();proc::managed_session.start_effects.release_terminal(launch->start_scope);
+          if(proc::managed_session.start_operation==op)proc::managed_session.start_operation.clear();lifecycle.unlock();
+        }
+      }
+      queue_start_cleanup(cert->uuid,op);
+      error=claimed.error=="none"?"cancelled":claimed.error;return false;
     }
     return true;
   }
   void release_start_reservation(const luma::start_intent::scope& scope) {
-    if(scope.empty())return;std::lock_guard lock(proc::managed_session.mutex);
-    auto journal=managed_start_journal();if(!journal)return;const auto state=journal->query(scope.client,scope.operation);
-    if(state.state=="executing"||state.state=="cancelling"||state.cleanup=="pending"||state.cleanup=="failed"||state.cleanup=="blocked")return;
-    if(proc::managed_session.start_operation==scope.operation)proc::managed_session.start_operation.clear();
+    if(scope.empty())return;auto journal=managed_start_journal();if(!journal)return;
+    bool no_effects=false,preserved_before_effects=false;
+    {std::lock_guard lock(proc::managed_session.mutex);
+      const auto state=journal->query(scope.client,scope.operation);
+      if(state.state=="executing"||state.cancellation_requested)
+        no_effects=proc::managed_session.start_effects.withdraw_before_effects(scope);
+      preserved_before_effects=!proc::proc.get_running_app_uuid().empty();
+    }
+    if(no_effects){
+      auto intent=journal->intent(scope.client,scope.operation);
+      if(intent)(void)journal->cancel(scope.client,scope.operation,intent->expected);
+      const auto done=journal->finish_no_effects(scope.client,scope.operation,scope.session,scope.app,scope.stream,preserved_before_effects);
+      if(done.state=="cancelled"&&done.cleanup=="none"){
+        std::lock_guard lock(proc::managed_session.mutex);proc::managed_session.start_effects.release_terminal(scope);
+        if(proc::managed_session.start_operation==scope.operation)proc::managed_session.start_operation.clear();
+      }
+    }
+    queue_start_cleanup(scope.client,scope.operation);
   }
   bool publish_start(std::shared_ptr<rtsp_stream::launch_session_t> launch,std::string& error) {
     if(launch->start_scope.empty()){if(managed_start_allowed(launch->start_scope,launch->unique_id))return true;error="unsupported";return false;}
@@ -1487,6 +1545,7 @@ namespace nvhttp {
     std::string token;
     {std::lock_guard lock(proc::managed_session.mutex);
       if(!managed_start_allowed(owner)||proc::managed_session.start_operation!=owner.operation){error="cancelled";return false;}
+      if(!proc::managed_session.start_effects.enter(owner)){error="cancelled";return false;}
       token=luma::display_guard::lease_id_for(owner.session,owner.app,owner.client);
     }
     const auto before=journal->query(owner.client,owner.operation);
@@ -2073,6 +2132,7 @@ namespace nvhttp {
 #ifdef LUMA_MANAGED_UI
     initialize_start_journal();
     start_cleanup.store(std::make_shared<scoped_cleanup_worker>());
+    schedule_start_expiry(managed_start_journal());
 #endif
 
     // resume doesn't always get the parameter "localAudioPlayMode"

@@ -187,6 +187,7 @@ namespace proc {
     if(managed_session.closing || managed_session.preparing_display) return 503;
 #ifdef LUMA_MANAGED_UI
     if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+    if(!launch_session->start_scope.empty()&&!managed_session.start_effects.enter(launch_session->start_scope))return 503;
 #endif
     if (_app_id == input_only_app_id) {
       terminate(false, false);
@@ -749,6 +750,7 @@ namespace proc {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if(managed_session.preparing_display)return luma::start_failure::reject("displayLeaseBusy");
     if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
+    if(!launch_session->start_scope.empty()&&!managed_session.start_effects.enter(launch_session->start_scope))return luma::start_failure::reject("cancelled");
     auto complete_release=[&](){
       if(release_display())return true;
       bool recovery_failed=luma::display_guard::recovery_failed();

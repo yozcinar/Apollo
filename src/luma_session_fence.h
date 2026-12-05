@@ -1,6 +1,7 @@
 #pragma once
 #include <mutex>
 #include "luma_display_owner.h"
+#include "luma_start_admission.h"
 #include <string>
 namespace luma {
 struct session_snapshot { std::string session, app, app_id, name, owner; };
@@ -10,6 +11,7 @@ class session_fence {
   std::recursive_mutex mutex;
   // Exact pending native start reservation, retained while journal I/O runs unlocked.
   std::string start_operation;
+  start_intent::effect_reservation start_effects;
   bool closing = false;
   bool preparing_display = false;
   session_snapshot current;

@@ -291,8 +291,13 @@ class journal {
     }
     return r;
   }
+  static std::shared_future<result> ready_result(result value) {
+    std::promise<result> promise;
+    promise.set_value(std::move(value));
+    return promise.get_future().share();
+  }
   template <class F>
-  result mutate(const std::string &client, const std::string &op, F fn,
+  std::shared_future<result> enqueue_mutation(const std::string &client, const std::string &op, F fn,
                 const std::string &coalesce = {}) {
     std::shared_future<result> future;
     {
@@ -302,7 +307,7 @@ class journal {
         future = prior->second;
       else {
         if (stopping_ || outstanding_ >= queue_limit)
-          return rejected(op, "limit");
+          return ready_result(rejected(op, "limit"));
         const auto admission_deadline = clock::now() + std::chrono::seconds(5);
         auto task = std::make_shared<std::packaged_task<result()>>(
             [this, client, op, fn, admission_deadline] {
@@ -334,6 +339,12 @@ class journal {
         wake_.notify_one();
       }
     }
+    return future;
+  }
+  template <class F>
+  result mutate(const std::string &client, const std::string &op, F fn,
+                const std::string &coalesce = {}) {
+    auto future = enqueue_mutation(client, op, std::move(fn), coalesce);
     if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
       auto r = base(op);
       r.error = "unknown";
@@ -529,7 +540,10 @@ public:
       return commit(std::move(next), q.client, q.operation);
     });
   }
-  result cancel(const std::string &client, const std::string &op, std::int32_t expected) {
+private:
+  std::optional<result> admit_cancel(const std::string &client, const std::string &op,
+                                    std::int32_t expected, const std::string &reason) {
+    if (!one_of(reason, {"none", "expired"})) return rejected(op, "invalid");
     if (!native_uuid(client) || !canonical_uuid(op) || expected < 0)
       return rejected(op, "invalid");
     {
@@ -547,9 +561,10 @@ public:
         volatile_cancel_.insert({client, op});
       }
     }
-    return mutate(
-        client, op,
-        [this, client, op, expected](table &next) {
+    return {};
+  }
+  result apply_cancel(table &next, const std::string &client, const std::string &op,
+                      std::int32_t expected, const std::string &reason) {
           auto ci = next.find(client);
           if (ci == next.end() && next.size() >= 256)
             return rejected(op, "limit");
@@ -584,12 +599,62 @@ public:
               return rejected(op, "limit", c.cursor);
             ++e->value.result_revision;
             e->value.cancellation_requested = true;
+            e->value.error = reason;
             e->value.state = e->effects ? "cancelling" : "cancelled";
             e->value.cleanup = e->effects ? "pending" : "none";
           }
           return commit(std::move(next), client, op);
-        },
-        client + op);
+  }
+public:
+  std::shared_future<result> cancel_async(const std::string &client, const std::string &op,
+      std::int32_t expected, const std::string &reason = "none") {
+    if(auto result=admit_cancel(client,op,expected,reason)) return ready_result(*result);
+    return enqueue_mutation(client,op,[this,client,op,expected,reason](table &next){
+      return apply_cancel(next,client,op,expected,reason);
+    },client+op);
+  }
+  result cancel(const std::string &client, const std::string &op, std::int32_t expected,
+                const std::string &reason = "none") {
+    if(auto result=admit_cancel(client,op,expected,reason)) return *result;
+    return mutate(client,op,[this,client,op,expected,reason](table &next){
+      return apply_cancel(next,client,op,expected,reason);
+    },client+op);
+  }
+  // Snapshot only: no writer, lifecycle or display waits. The expiry scheduler
+  // calls the ordinary durable Cancel path outside this lock. A late commit
+  // cannot erase its cancellation fence. Streaming has no start deadline.
+  std::vector<request> expired(std::chrono::steady_clock::time_point now = clock::now()) const {
+    std::vector<request> due;
+    std::lock_guard lock(state_mutex_);
+    if (!ready_) return due;
+    for (const auto &client : published_)
+      for (const auto &e : client.second.records)
+        if (!e.value.cancellation_requested && e.deadline != clock::time_point{} &&
+            now >= e.deadline &&
+            one_of(e.value.state, {"accepted", "executing", "awaitingStream"})) {
+          due.push_back(e.intent);
+          if (due.size() == queue_limit) return due;
+        }
+    return due;
+  }
+  // Private native attestation: the caller already withdrew this exact
+  // lifecycle reservation before any proc/guardian/RTSP entry. Never use this
+  // for a started effect, restart inference, missing lease, or missing file.
+  result finish_no_effects(const std::string &client, const std::string &op,
+      const std::string &session, const std::string &app, const std::string &stream, bool game_preserved) {
+    return mutate(client, op, [this, client, op, session, app, stream, game_preserved](table &next) {
+      auto ci = next.find(client);
+      if (ci == next.end()) return rejected(op, "operationChanged");
+      auto &c = ci->second; auto e = find(c, op);
+      if (!e || e->value.session != session || e->value.app != app || e->stream != stream ||
+          !e->value.lease.empty() || !e->value.cancellation_requested)
+        return rejected(op, "operationChanged", c.cursor);
+      if (e->value.state == "cancelled") return current(*e, c.cursor);
+      if (e->value.result_revision == 2147483647) return rejected(op, "limit", c.cursor);
+      e->effects = false; e->value.state = "cancelled"; e->value.cleanup = "none";
+      e->value.game_preserved = game_preserved; ++e->value.result_revision;
+      return commit(std::move(next), client, op);
+    });
   }
   bool effect_allowed(const std::string &client, const std::string &op) const {
     std::lock_guard lock(state_mutex_);
@@ -634,6 +699,7 @@ public:
       e->value.app = app;
       e->stream = stream;
       e->effects = true;
+      e->deadline = clock::now() + std::chrono::seconds(120);
       e->value.state = "executing";
       ++e->value.result_revision;
       return commit(std::move(next), client, op);
