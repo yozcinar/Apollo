@@ -197,6 +197,16 @@ namespace proc {
     _launch_session = launch_session;
     managed_session.opened({uuid_util::uuid_t::generate().string(), app.uuid, app.id, app.name, launch_session->unique_id});
     allow_client_commands = app.allow_client_commands;
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    auto game_identity=luma::game_process::catalog(app.uuid,app.cmd);
+    _adopted_game=luma::game_process::scan(game_identity.paths);
+    _adopted_scope=managed_session.snapshot();
+    const bool adopting_game=!_adopted_game.empty();
+    if(adopting_game)BOOST_LOG(info)<<"Luma adopting running game without launch command session="<<_adopted_scope.session<<" app="<<_adopted_scope.app<<" pid="<<_adopted_game.front().pid;
+#else
+    const bool adopting_game=false;
+#endif
+
 
     uint32_t client_width = launch_session->width ? launch_session->width : 1920;
     uint32_t client_height = launch_session->height ? launch_session->height : 1080;
@@ -244,6 +254,11 @@ namespace proc {
     }
 
 #ifdef LUMA_MANAGED_UI
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(game_identity.steam&&game_identity.paths.empty()){
+      luma::start_failure::reject("gameIdentityUnavailable");return 503;
+    }
+#endif
     if (!prepare_display(launch_session, &lifecycle_lock)) {
       release_display();
       managed_session.cleared();
@@ -451,6 +466,9 @@ namespace proc {
 
     std::error_code ec;
     _app_prep_begin = std::begin(_app.prep_cmds);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(adopting_game&&game_identity.legacy_lifecycle)_app_prep_begin=std::end(_app.prep_cmds);
+#endif
     _app_prep_it = _app_prep_begin;
 
     for (; _app_prep_it != std::end(_app.prep_cmds); ++_app_prep_it) {
@@ -500,7 +518,7 @@ namespace proc {
       }
     }
 
-    if (_app.cmd.empty()) {
+    if (_app.cmd.empty() || adopting_game) {
       BOOST_LOG(info) << "No commands configured, showing desktop..."sv;
       placebo = true;
     } else {
@@ -596,6 +614,9 @@ namespace proc {
 #endif
 
     if (placebo) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      if(!_adopted_game.empty()&&!std::any_of(_adopted_game.begin(),_adopted_game.end(),luma::game_process::alive)){terminate();return 0;}
+#endif
       return _app_id;
     } else if (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) {
       // The app is still running if any process in the group is still running
@@ -666,6 +687,12 @@ namespace proc {
       return false;
     }
 #endif
+    auto place_adopted=[&](){
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      if(!_adopted_game.empty()&&!luma::game_process::place(_adopted_game,platf::from_utf8(this->display_name)))return luma::start_failure::reject("gameWindowUnavailable");
+#endif
+      return true;
+    };
     bool prepared=false;
     auto failed_prepare=util::fail_guard([&]{if(!prepared){
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
@@ -685,7 +712,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       if(unchanged){
         launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
         config::video.output_name=display_device::map_display_name(this->display_name);
-        _launch_session=launch_session;prepared=true;return true;
+        _launch_session=launch_session;if(!place_adopted())return false;prepared=true;return true;
       }
 #ifdef LUMA_MANAGED_UI
       // Measured on the actual SudoVDA driver: advertised modes can change in
@@ -712,7 +739,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           if(exact){
             launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
             config::video.output_name=display_device::map_display_name(this->display_name);
-            display_device::reset_persistence();_launch_session=launch_session;prepared=true;
+            display_device::reset_persistence();_launch_session=launch_session;if(!place_adopted())return false;prepared=true;
             luma::display_guard::log("in-place mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(fps)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
             return true;
           }
@@ -731,7 +758,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
       config::video.output_name=display_device::map_display_name(this->display_name);
       display_device::configure_display(config::video,*launch_session);
-      display_device::reset_persistence();_launch_session=launch_session;prepared=true;return true;
+      display_device::reset_persistence();_launch_session=launch_session;if(!place_adopted())return false;prepared=true;return true;
 #endif
     }
 #endif
@@ -870,6 +897,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       }
     }
 #endif
+    if(!place_adopted())return false;
     prepared=true;
     return true;
   }
@@ -1028,6 +1056,13 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 
   bool proc_t::close_gracefully() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(!_adopted_game.empty()){
+      auto state=managed_session.snapshot();
+      if(state.session!=_adopted_scope.session||state.app!=_adopted_scope.app||state.owner!=_adopted_scope.owner)return false;
+      if(!luma::game_process::close(_adopted_game,false))return false;
+    }
+#endif
     if (_process_group.valid() && platf::process_group_running((std::uintptr_t)_process_group.native_handle())) {
       if (!platf::request_process_group_exit((std::uintptr_t)_process_group.native_handle())) return false;
       auto deadline = std::chrono::steady_clock::now() + 5s;
@@ -1039,12 +1074,26 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     return true;
   }
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  bool proc_t::force_close_adopted_game(){
+    std::lock_guard lock(managed_session.mutex);auto state=managed_session.snapshot();
+    if(_adopted_game.empty())return true;
+    if(state.session!=_adopted_scope.session||state.app!=_adopted_scope.app||state.owner!=_adopted_scope.owner)return false;
+    return luma::game_process::close(_adopted_game,true);
+  }
+#endif
+
   void proc_t::terminate(bool immediate, bool needs_refresh) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     const auto ending_owner=_launch_session?_launch_session->display_owner:luma::display_owner{};
 #endif
     managed_session.cleared();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    // A disconnect/refresh/failure never closes an adopted game. Only the
+    // authenticated, session-scoped end API can request normal/forced close.
+    _adopted_game.clear();_adopted_scope={};
+#endif
     std::error_code ec;
     placebo = false;
 

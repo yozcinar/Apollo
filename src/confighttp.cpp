@@ -708,6 +708,9 @@ namespace confighttp {
           // Closing prevents execute/refresh from substituting another process.
           // Do not hold the mutex while joining stream threads (pause needs it).
           if (!force && !proc::proc.close_gracefully()) { outcome="needsForce"; break; }
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+          if(force&&!proc::proc.force_close_adopted_game()){outcome="needsForce";break;}
+#endif
           rtsp_stream::terminate_sessions();
           proc::proc.terminate();
 #if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
@@ -732,6 +735,12 @@ namespace confighttp {
       std::string content = file_handler::read_file(config::stream.file_apps.c_str());
       nlohmann::json file_tree = nlohmann::json::parse(content);
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      // Runtime IDs belong to the current parsed catalog, never guessed from names.
+      nlohmann::json ids=nlohmann::json::object();
+      { std::lock_guard lock(proc::managed_session.mutex);for(const auto&app:proc::proc.get_apps())ids[app.uuid]=app.id; }
+      file_tree["luma_game_app_ids"]=ids;
+#endif
       file_tree["current_app"] = proc::proc.get_running_app_uuid();
       file_tree["host_uuid"] = http::unique_id;
       file_tree["host_name"] = config::nvhttp.sunshine_name;

@@ -15,6 +15,7 @@
 // standard includes
 #include <optional>
 #include "luma_session_fence.h"
+#include "luma_game_process.h"
 #include <unordered_map>
 
 // lib includes
@@ -149,9 +150,16 @@ namespace proc {
     void resume();
     void pause();
     bool close_gracefully();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    bool force_close_adopted_game();
+#endif
     void terminate(bool immediate = false, bool needs_refresh = true);
 
   private:
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    std::vector<luma::game_process::identity> _adopted_game;
+    luma::session_snapshot _adopted_scope;
+#endif
     int _app_id = 0;
     std::string _app_name;
 
