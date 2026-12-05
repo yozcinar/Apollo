@@ -146,6 +146,7 @@ namespace proc {
     bool release_display(const luma::display_owner& owner = {});
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     bool finish_empty_desktop(const luma::display_owner& owner);
+    bool finish_idle_desktop(const std::string& session, const std::string& app, const std::string& client);
 #endif
     void resume();
     void pause();

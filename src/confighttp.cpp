@@ -671,6 +671,13 @@ namespace confighttp {
       }
       auto expected=luma::display_guard::active_owner;
       const auto lease=data.at("displayLeaseID").get<std::string>();
+      // A guardian may already have restored/released the display, while the
+      // empty Desktop placeholder survives. Finish only that exact idle owner.
+      // Re-read peers under the lifecycle lock; never consume a stale snapshot.
+      if(lease.empty()&&luma::display_guard::active_token.empty()&&rtsp_stream::get_all_session_uuids().empty()){
+        const bool finished=proc::proc.finish_idle_desktop(state.session,state.app,state.owner);
+        send_response(response,{{"status",true},{"outcome",finished?"released":"changed"}});return;
+      }
       if(!luma::display_guard::token_valid(lease)||lease!=luma::display_guard::active_token||!expected.session_matches(state.session,state.app,state.owner)){
         luma::display_guard::log("ignored stale API display release");send_response(response,{{"status",true},{"outcome","changed"}});return;
       }

@@ -950,6 +950,16 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  bool proc_t::finish_idle_desktop(const std::string& session, const std::string& app, const std::string& client) {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    auto state=managed_session.snapshot();
+    if(managed_session.preparing_display||managed_session.closing||!_launch_session||
+       state.session!=session||state.app!=app||state.owner!=client)return false;
+    // Reuse the immutable launch owner including its stream generation. This
+    // can never select a game/process: finish_empty_desktop enforces that.
+    return finish_empty_desktop(_launch_session->display_owner);
+  }
+
   bool proc_t::finish_empty_desktop(const luma::display_owner& owner) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
     auto state=managed_session.snapshot();
