@@ -105,6 +105,7 @@ int main(int argc, char *argv[]) {
   if(argc==2 && std::string_view(argv[1])=="--luma-display-recover-stale")return luma::display_guard::recover_stale();
   if(argc==2 && std::string_view(argv[1])=="--luma-display-guardian-smoke")return luma::display_guard::smoke_test();
   if(argc==2 && std::string_view(argv[1])=="--luma-display-guardian-controlled-test")return luma::display_guard::controlled_test();
+  if(argc==2 && std::string_view(argv[1])=="--luma-display-guardian-freeze-test")return luma::display_guard::controlled_test(true);
 #endif
   lifetime::argv = argv;
 

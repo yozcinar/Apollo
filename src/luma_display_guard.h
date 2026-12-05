@@ -8,6 +8,8 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
+#include <atomic>
 #include <nlohmann/json.hpp>
 #include "luma_display_guard_policy.h"
 #include "luma_start_failure.h"
@@ -74,7 +76,27 @@ inline bool other_host_busy(){
  return false;
 }
 inline void remove_owned(const json&j){if(!j.value("bound",false))return;auto raw=j.at("guid").get<std::vector<unsigned char>>();if(raw.size()!=sizeof(GUID))return;GUID guid;memcpy(&guid,raw.data(),sizeof(guid));handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));if(driver.value!=INVALID_HANDLE_VALUE&&SUDOVDA::CheckProtocolCompatible(driver.value))(void)SUDOVDA::RemoveVirtualDisplay(driver.value,guid);}
-inline bool stream_active(const std::string&t){handle event(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));return event.value&&WaitForSingleObject(event.value,0)==WAIT_OBJECT_0;}
+struct heartbeat_page {
+ handle mapping;volatile LONG64* value=nullptr;
+ ~heartbeat_page(){if(value)UnmapViewOfFile((void*)value);}
+};
+inline std::shared_ptr<heartbeat_page> heartbeat_state;
+inline std::shared_ptr<heartbeat_page> open_heartbeat(const std::string&t,bool create){
+ auto page=std::make_shared<heartbeat_page>();auto name=event_name(t,L"-heartbeat");
+ page->mapping.reset(create?CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(LONG64),name.c_str()):OpenFileMappingW(FILE_MAP_READ|FILE_MAP_WRITE,FALSE,name.c_str()));
+ if(!page->mapping.value)return {};
+ page->value=(volatile LONG64*)MapViewOfFile(page->mapping.value,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(LONG64));
+ return page->value?page:std::shared_ptr<heartbeat_page>{};
+}
+inline bool heartbeat_fresh(const std::shared_ptr<heartbeat_page>&page){
+ if(!page)return false;auto last=(unsigned long long)InterlockedCompareExchange64(page->value,0,0);
+ auto now=GetTickCount64();return last&&now>=last&&now-last<10000;
+}
+// Updated by actual video progress, not an unrelated watchdog thread. Keeping
+// the process alive while capture/sending stalls must not mask a sick Host.
+inline void heartbeat(){auto page=std::atomic_load(&heartbeat_state);if(page)InterlockedExchange64(page->value,(LONG64)GetTickCount64());}
+inline bool stream_active(const std::string&t){handle event(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));return event.value&&WaitForSingleObject(event.value,0)==WAIT_OBJECT_0&&heartbeat_fresh(open_heartbeat(t,false));}
+
 inline bool restore(const std::string&t,bool normal){
  for(int attempt=0;attempt<30;attempt++){
   if(!current(t)){log("skip replaced lease "+t);return true;}
@@ -110,7 +132,7 @@ inline int guardian(const std::string&t,bool stale=false){
   auto j=read();if(j.at("token")!=t)return 0;
   handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));
   bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
-  if(stale&&alive)return 0;
+  if(stale&&alive&&stream_active(t))return 0;
   if(!stale){
    if(!alive)return restore(t,false)?0:4;
    handle ready(OpenEventW(EVENT_MODIFY_STATE,FALSE,event_name(t,L"-ready").c_str()));
@@ -121,27 +143,35 @@ inline int guardian(const std::string&t,bool stale=false){
    if(!streaming.value||!disconnected.value)return 2;
    guard_policy::grace_deadline grace(GetTickCount64());
    SetEvent(ready.value);log("armed "+t);
-   bool active=false;
+   auto pulse=open_heartbeat(t,false);if(!pulse)return 2;
+   bool active=false,missing=false;
    for(;;){
-    HANDLE idle_waits[]={owner.value,release.value,streaming.value,disconnected.value};
-    HANDLE active_waits[]={owner.value,release.value,disconnected.value};
-    auto reason=WaitForMultipleObjects(active?3:4,active?active_waits:idle_waits,FALSE,active?INFINITE:grace.remaining(GetTickCount64()));
+    // Poll independently of the owner handles: a suspended/deadlocked Host
+    // does not signal its process handle or clear its streaming event.
+    HANDLE waits[]={owner.value,release.value};
+    auto timeout=active?1000UL:std::min(1000UL,grace.remaining(GetTickCount64()));
+    auto reason=WaitForMultipleObjects(2,waits,FALSE,timeout);
     if(reason==WAIT_OBJECT_0||reason==WAIT_OBJECT_0+1){
      log(std::string(reason==WAIT_OBJECT_0?"engine exited ":"release requested ")+t);
      return restore(t,reason==WAIT_OBJECT_0+1)?0:4;
     }
-    if(reason==WAIT_TIMEOUT){
-     if(stream_active(t)){active=true;grace.connected();continue;}
-     log("inactive stream grace expired "+t);
+    if(reason!=WAIT_TIMEOUT)return 2;
+    bool signaled=WaitForSingleObject(streaming.value,0)==WAIT_OBJECT_0;
+    bool fresh=heartbeat_fresh(pulse);
+    if(signaled&&fresh){
+     if(!active)log(missing?"heartbeat resumed "+t:"stream connected "+t);
+     active=true;missing=false;grace.connected();continue;
+    }
+    if(active){
+     active=false;missing=signaled&&!fresh;grace.disconnected(GetTickCount64());
+     log(missing?"heartbeat missing; independent 60s recovery armed "+t:"stream disconnected; independent 60s recovery armed "+t);
+    }
+    if(grace.expired(GetTickCount64())){
+     log(missing?"heartbeat grace expired "+t:"inactive stream grace expired "+t);
      bool restored=restore(t,true);
-     if(!restored&&current(t)&&stream_active(t)){active=true;grace.connected();continue;}
+     if(!restored&&current(t)&&stream_active(t)){active=true;missing=false;grace.connected();continue;}
      return restored?0:4;
     }
-    if(!active&&reason==WAIT_OBJECT_0+2){active=true;grace.connected();log("stream connected "+t);continue;}
-    if((active&&reason==WAIT_OBJECT_0+2)||(!active&&reason==WAIT_OBJECT_0+3)){
-     active=false;grace.disconnected(GetTickCount64());log("stream disconnected; independent 60s recovery armed "+t);continue;
-    }
-    return 2;
    }
   }
   return restore(t,false)?0:4;
@@ -150,6 +180,8 @@ inline int guardian(const std::string&t,bool stale=false){
 inline handle child,ready_event,release_event,streaming_event,disconnected_event;
 inline std::string active_token;
 inline bool launch(){
+ auto page=open_heartbeat(active_token,true);if(!page)return false;
+ std::atomic_store(&heartbeat_state,page);heartbeat();
  ready_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-ready").c_str()));release_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-release").c_str()));
  streaming_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-streaming").c_str()));
  disconnected_event.reset(CreateEventW(nullptr,FALSE,FALSE,event_name(active_token,L"-disconnected").c_str()));
@@ -164,7 +196,7 @@ inline bool launch(){
 inline bool owns_current_lease(){return !active_token.empty()&&current(active_token);}
 inline void set_streaming(bool active){
  if(!owns_current_lease())return;
- if(active){if(streaming_event.value)SetEvent(streaming_event.value);}
+ if(active){heartbeat();if(streaming_event.value)SetEvent(streaming_event.value);}
  else {if(streaming_event.value)ResetEvent(streaming_event.value);if(disconnected_event.value)SetEvent(disconnected_event.value);}
 }
 inline bool begin(){try{
@@ -196,7 +228,7 @@ inline bool bind(const std::wstring&name,const GUID&guid){try{
  }catch(...){return false;}}
 inline bool finish(){if(active_token.empty()||!current(active_token)){active_token.clear();return true;}if(!release_event.value)return false;SetEvent(release_event.value);if(!child.value||WaitForSingleObject(child.value,6000)!=WAIT_OBJECT_0)return false;DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;active_token.clear();child.reset();ready_event.reset();release_event.reset();streaming_event.reset();disconnected_event.reset();return true;}
 inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}
-inline int controlled_test(){
+inline int controlled_test(bool freeze=false){
  wchar_t allowed[8]{};if(GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)!=1||allowed[0]!=L'1')return 2;
  if(!begin())return 2;
  handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));
@@ -216,6 +248,11 @@ inline int controlled_test(){
  if(!code)code=SetDisplayConfig(1,&isolated,(UINT32)modes.size(),modes.data(),flags|SDC_APPLY);
  if(code){log("controlled topology test refused code "+std::to_string(code));SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
  log("controlled virtual-only topology active; no encoder or game was started "+active_token);
+ if(freeze){
+  set_streaming(true);log("controlled heartbeat active; suspend this owner without terminating it "+active_token);
+  for(int i=0;i<240&&current(active_token);i++){heartbeat();Sleep(500);}
+  (void)finish();return 0;
+ }
  Sleep(1000);TerminateProcess(GetCurrentProcess(),74);return 74;
 }
 inline int smoke_test(){if(!begin())return 2;log("smoke parent termination; display was not changed "+active_token);TerminateProcess(GetCurrentProcess(),74);return 74;}

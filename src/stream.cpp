@@ -1350,6 +1350,9 @@ namespace stream {
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
 
     while (auto packet = packets->pop()) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      luma::display_guard::heartbeat();
+#endif
       if (shutdown_event->peek()) {
         break;
       }
