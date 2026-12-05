@@ -169,7 +169,7 @@ namespace proc {
 
   void proc_t::launch_input_only() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing||managed_session.preparing_display||!managed_session.start_operation.empty()) return;
+    if(managed_session.closing||managed_session.preparing_display||managed_session.start_pending()) return;
     managed_session.cleared();
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
@@ -187,7 +187,7 @@ namespace proc {
     std::unique_lock lifecycle_lock(managed_session.mutex);
     if(managed_session.closing || managed_session.preparing_display || managed_session.close_recovery_pending) return 503;
 #ifdef LUMA_MANAGED_UI
-    if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+    if((managed_session.start_pending()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
     if(!launch_session->start_scope.empty()&&!managed_session.start_effects.enter(launch_session->start_scope))return 503;
 #endif
     if (_app_id == input_only_app_id) {
@@ -761,7 +761,7 @@ namespace proc {
     std::unique_lock lifecycle_lock(managed_session.mutex);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if(managed_session.preparing_display)return luma::start_failure::reject("displayLeaseBusy");
-    if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
+    if((managed_session.start_pending()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
     if(!launch_session->start_scope.empty()&&!managed_session.start_effects.enter(launch_session->start_scope))return luma::start_failure::reject("cancelled");
     auto complete_release=[&](){
       if(release_display())return true;
@@ -2198,7 +2198,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 
   void refresh(const std::string &file_name, bool needs_terminate) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing||managed_session.preparing_display||!managed_session.start_operation.empty()) return;
+    if(managed_session.closing||managed_session.preparing_display||managed_session.start_pending()) return;
     if (needs_terminate) {
       proc.terminate(false, false);
     }

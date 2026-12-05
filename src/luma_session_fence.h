@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <mutex>
 #include "luma_display_owner.h"
 #include "luma_start_admission.h"
@@ -11,6 +12,34 @@ class session_fence {
   std::recursive_mutex mutex;
   // Exact pending native start reservation, retained while journal I/O runs unlocked.
   std::string start_operation;
+  // A start that never reports streaming or a terminal failure must not block leave and the next
+  // start until the Host restarts: the lock is released when its operation streams, ends, or ages out.
+  static constexpr std::chrono::seconds start_operation_lifetime {120};
+  std::chrono::steady_clock::time_point start_operation_since {};
+  void begin_start_operation(const std::string &op, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+    std::lock_guard lock(mutex);
+    start_operation = op;
+    start_operation_since = now;
+  }
+  // The start reached streaming (or otherwise ended). Another operation's lock is left alone.
+  void finish_start_operation(const std::string &op) {
+    std::lock_guard lock(mutex);
+    if (start_operation == op) {
+      start_operation.clear();
+      start_operation_since = {};
+    }
+  }
+  // True only while a start still legitimately owns the lock; past its lifetime it is released here.
+  bool start_pending(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+    std::lock_guard lock(mutex);
+    if (start_operation.empty()) return false;
+    if (now - start_operation_since > start_operation_lifetime) {
+      start_operation.clear();
+      start_operation_since = {};
+      return false;
+    }
+    return true;
+  }
   start_intent::effect_reservation start_effects;
   bool closing = false;
   bool close_recovery_pending = false;
@@ -31,7 +60,7 @@ class session_fence {
     std::lock_guard lock(mutex);if(recovery_session==session&&recovery_owner==owner){close_recovery_pending=false;recovery_session.clear();recovery_owner.clear();}
   }
   bool begin_detached_force(const std::string&op,const std::string&session,const std::string&owner,unsigned long long generation){
-    std::lock_guard lock(mutex);if(closing||preparing_display||(close_recovery_pending&&(recovery_session!=session||recovery_owner!=owner))||!current.session.empty()||!start_operation.empty()||generation!=relationship_generation||generation==~0ULL)return false;
+    std::lock_guard lock(mutex);if(closing||preparing_display||(close_recovery_pending&&(recovery_session!=session||recovery_owner!=owner))||!current.session.empty()||start_pending()||generation!=relationship_generation||generation==~0ULL)return false;
     closing=true;close_operation=op;closing_session=session;closing_owner=owner;return true;
   }
   bool preparing_display = false;
@@ -48,7 +77,7 @@ class session_fence {
   }
   end_result begin_end(const std::string &session, const std::string &app, const std::string &owner) {
     std::lock_guard lock(mutex);
-    if (closing || preparing_display || !start_operation.empty()) return end_result::busy;
+    if (closing || preparing_display || start_pending()) return end_result::busy;
     if (current.session.empty()) return end_result::inactive;
     if (owner.empty() || current.owner != owner) return end_result::wrong_owner;
     if (session.empty() || app.empty() || current.session != session || current.app != app) return end_result::changed;

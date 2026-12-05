@@ -40,7 +40,7 @@ inline json action(const std::string& raw){
       // Slot inspection is bounded under lifecycle->slot lock order. Admission
       // uses the same lifecycle lock; stream stop/join is never performed here.
       const observation observed{current.session,current.app,current.owner,display_guard::active_token,
-        fence.closing||fence.preparing_display||fence.close_recovery_pending||!fence.start_operation.empty(),
+        fence.closing||fence.preparing_display||fence.close_recovery_pending||fence.start_pending(),
         rtsp_stream::active_or_draining(),
         display.session_matches(request.session,request.app,request.owner)&&proc::proc.owns_session_display(display),restored};
       const auto admission=admit(request,observed);

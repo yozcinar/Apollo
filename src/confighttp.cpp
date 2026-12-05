@@ -1810,7 +1810,7 @@ namespace confighttp {
       try{const auto data=luma::stream_intent::unique_object(request->content.string());
         if(data.size()!=2||data.at("schemaVersion")!=1||!luma::start_intent::canonical_uuid(data.at("operationID").get<std::string>()))throw std::invalid_argument("Invalid maintenance request");
         std::lock_guard lock(proc::managed_session.mutex);const auto state=proc::managed_session.snapshot();auto starts=nvhttp::managed_start_journal();
-        const bool idle=state.session.empty()&&!proc::managed_session.preparing_display&&!proc::managed_session.closing&&!proc::managed_session.close_recovery_pending&&proc::managed_session.start_operation.empty()&&starts&&!starts->has_active()&&rtsp_stream::get_all_session_uuids().empty();
+        const bool idle=state.session.empty()&&!proc::managed_session.preparing_display&&!proc::managed_session.closing&&!proc::managed_session.close_recovery_pending&&!proc::managed_session.start_pending()&&starts&&!starts->has_active()&&rtsp_stream::get_all_session_uuids().empty();
         if(idle)luma::driver_gate::maintenance.store(true);
         send_response(response,{{"schemaVersion",1},{"operationID",data.at("operationID")},{"outcome",idle?"admitted":"busy"}});
       }catch(...){send_response(response,{{"schemaVersion",1},{"outcome","busy"}});}

@@ -1291,7 +1291,11 @@ namespace nvhttp {
     if(owner.empty())return true;auto journal=managed_start_journal();if(!journal)return false;
     auto state=journal->query(owner.client,owner.operation);
     auto result=journal->transition(owner.client,owner.operation,state.result_revision,"streaming",state.lease);
-    if(result.outcome=="accepted"&&managed_start_allowed(owner))return true;
+    if(result.outcome=="accepted"&&managed_start_allowed(owner)){
+      // Streaming is the end of the start: release its lock so leave and the next start are not "busy".
+      proc::managed_session.finish_start_operation(owner.operation);
+      return true;
+    }
     auto intent=journal->intent(owner.client,owner.operation);if(intent)(void)journal->cancel(owner.client,owner.operation,intent->expected);
     queue_start_cleanup(owner.client,owner.operation);return false;
   }
@@ -1490,14 +1494,14 @@ namespace nvhttp {
     if(!intent||intent->kind!=kind||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
     std::unique_lock lifecycle(proc::managed_session.mutex);
     auto current=proc::managed_session.snapshot();
-    if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||!proc::managed_session.start_operation.empty()){error="busy";return false;}
+    if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||proc::managed_session.start_pending()){error="busy";return false;}
     if(!current.session.empty()&&(current.owner!=cert->uuid||current.app!=app_uuid)){error="sessionChanged";return false;}
     if(kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
     auto session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
     launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
     launch->stream_options=intent->stream_options;
     if(!proc::managed_session.start_effects.reserve(launch->start_scope)){error="busy";return false;}
-    proc::managed_session.start_operation=op;
+    proc::managed_session.begin_start_operation(op);
     lifecycle.unlock();
     // Persist immutable session/app/client/stream before any display or command.
     const auto claimed=journal->claim(cert->uuid,op,prior.result_revision,session,app_uuid,std::to_string(launch->id));
