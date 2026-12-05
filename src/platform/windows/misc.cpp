@@ -526,7 +526,7 @@ namespace platf {
     } else {
       auto winerror = GetLastError();
       BOOST_LOG(error) << "Failed to launch process: "sv << winerror;
-      ec = std::make_error_code(std::errc::invalid_argument);
+      ec = std::error_code(static_cast<int>(winerror), std::system_category());
       // We must NOT attach the failed process here, since this case can potentially be induced by ACL
       // manipulation (denying yourself execute permission) to cause an escalation of privilege.
       // So to protect ourselves against that, we'll return an empty child process instead.
@@ -1012,6 +1012,7 @@ namespace platf {
     });
 
     BOOL ret;
+    DWORD launch_error = ERROR_SUCCESS;
     if (is_running_as_system()) {
       // Duplicate the current user's token
       HANDLE user_token = retrieve_users_token(elevated);
@@ -1037,6 +1038,7 @@ namespace platf {
         std::wstring env_block = create_environment_block(cloned_env);
         std::wstring wcmd = resolve_command_string(cmd, start_dir, user_token, creation_flags);
         ret = CreateProcessAsUserW(user_token, NULL, (LPWSTR) wcmd.c_str(), NULL, NULL, !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES), creation_flags, env_block.data(), start_dir.empty() ? NULL : start_dir.c_str(), (LPSTARTUPINFOW) &startup_info, &process_info);
+        if (!ret) launch_error = GetLastError();
       });
     }
     // Otherwise, launch the process using CreateProcessW()
@@ -1061,8 +1063,19 @@ namespace platf {
       std::wstring env_block = create_environment_block(cloned_env);
       std::wstring wcmd = resolve_command_string(cmd, start_dir, NULL, creation_flags);
       ret = CreateProcessW(NULL, (LPWSTR) wcmd.c_str(), NULL, NULL, !!(startup_info.StartupInfo.dwFlags & STARTF_USESTDHANDLES), creation_flags, env_block.data(), start_dir.empty() ? NULL : start_dir.c_str(), (LPSTARTUPINFOW) &startup_info, &process_info);
+      if (!ret) launch_error = GetLastError();
     }
 
+    // Keep CreateProcess's actual error before token/attribute RAII cleanup.
+    // Log bounded context, never the command/environment (may contain secrets).
+    if (!ret && !ec) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+      const bool job_known = QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr);
+      BOOST_LOG(error) << "Luma process launch failed win32=" << launch_error
+        << " flags=" << creation_flags << " job_limits_known=" << job_known
+        << " job_limits=" << limits.BasicLimitInformation.LimitFlags;
+      SetLastError(launch_error);
+    }
     // Use the results of the launch to create a bp::child object
     return create_boost_child_from_results(ret, cmd, ec, process_info);
   }
