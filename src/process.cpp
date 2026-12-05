@@ -601,6 +601,17 @@ namespace proc {
     return 0;
   }
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  static bool luma_group_has_processes(const boost::process::v1::group& group) {
+    if(!group.valid())return false;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+    // A default Windows process group owns a valid, EMPTY Job Object.
+    // Query failures remain busy, never an excuse to close an unknown group.
+    if(!QueryInformationJobObject(group.native_handle(),JobObjectBasicAccountingInformation,&info,sizeof(info),nullptr))return true;
+    return info.ActiveProcesses!=0;
+  }
+#endif
+
   int proc_t::running() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
     if(managed_session.preparing_display)return _app_id;
@@ -617,7 +628,7 @@ namespace proc {
     if (placebo) {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
       if(!managed_session.closing&&_launch_session&&
-         luma::guard_policy::empty_desktop(_app.name,placebo,!_app.cmd.empty(),bool(_process),bool(_process_group),!_app.detached.empty())&&
+         luma::guard_policy::empty_desktop(_app.name,placebo,!_app.cmd.empty(),bool(_process),luma_group_has_processes(_process_group),!_app.detached.empty())&&
          rtsp_stream::get_all_session_uuids().empty()&&!luma::display_guard::owns_current_lease()){
         const auto expected=_launch_session->display_owner;
         // Preserve the unexpected-disconnect grace while a lease is current.
@@ -1019,7 +1030,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     // Only an empty desktop placeholder can end here. Never close a game,
     // launcher, detached command, or process group through display release.
     if (!luma::guard_policy::empty_desktop(_app.name, placebo,
-        !_app.cmd.empty(), bool(_process), bool(_process_group), !_app.detached.empty())) return false;
+        !_app.cmd.empty(), bool(_process), luma_group_has_processes(_process_group), !_app.detached.empty())) return false;
     terminate(false, false);
     return true;
   }
