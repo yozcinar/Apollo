@@ -9,6 +9,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <tlhelp32.h>
+#include <setupapi.h>
 #include "luma_start_journal_file.h"
 #include <winhttp.h>
 #include <filesystem>
@@ -19,6 +20,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <array>
 #include <cwctype>
 #include <memory>
 #include <atomic>
@@ -778,13 +780,54 @@ inline display_reboot::device reboot_device(const DISPLAYCONFIG_PATH_INFO&p){
  if(DisplayConfigGetDeviceInfo(&info.header)||!info.monitorDevicePath[0])throw std::runtime_error("Physical monitor identity unavailable");
  return {reboot_adapter(p),reboot_utf8(info.monitorDevicePath),(std::uint64_t)(DWORD)p.targetInfo.adapterId.HighPart<<32|p.targetInfo.adapterId.LowPart,p.targetInfo.id,p.sourceInfo.id};
 }
+inline std::optional<std::string> reboot_monitor_identity(const std::string& monitor) {
+ const auto wide_path = fs::u8path(monitor).wstring();
+ struct device_set {
+  HDEVINFO handle = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+  ~device_set() { if (handle != INVALID_HANDLE_VALUE) SetupDiDestroyDeviceInfoList(handle); }
+ } devices;
+ if (devices.handle == INVALID_HANDLE_VALUE) return {};
+ SP_DEVICE_INTERFACE_DATA interface_data{};
+ interface_data.cbSize = sizeof(interface_data);
+ if (!SetupDiOpenDeviceInterfaceW(devices.handle, wide_path.c_str(), 0, &interface_data)) return {};
+ SP_DEVINFO_DATA device{};
+ device.cbSize = sizeof(device);
+ DWORD required = 0;
+ if (SetupDiGetDeviceInterfaceDetailW(devices.handle, &interface_data, nullptr, 0, &required, &device) ||
+     GetLastError() != ERROR_INSUFFICIENT_BUFFER) return {};
+ const auto key = SetupDiOpenDevRegKey(devices.handle, &device, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
+ if (key == INVALID_HANDLE_VALUE) return {};
+ std::array<unsigned char, 4096> edid{};
+ DWORD size = static_cast<DWORD>(edid.size());
+ const auto read = RegGetValueW(key, nullptr, L"EDID", RRF_RT_REG_BINARY, nullptr, edid.data(), &size);
+ RegCloseKey(key);
+ if (read != ERROR_SUCCESS || size < 128) return {};
+ constexpr std::array<unsigned char, 8> header = {0, 255, 255, 255, 255, 255, 255, 0};
+ if (!std::equal(header.begin(), header.end(), edid.begin())) return {};
+ unsigned int checksum = 0;
+ for (size_t i = 0; i < 128; ++i) checksum += edid[i];
+ if ((checksum & 255) != 0 || (edid[8] == 0 && edid[9] == 0)) return {};
+ const auto serial = edid.begin() + 12;
+ if (std::all_of(serial, serial + 4, [](auto b) { return b == 0; }) ||
+     std::all_of(serial, serial + 4, [](auto b) { return b == 255; })) return {};
+ constexpr char hex[] = "0123456789ABCDEF";
+ std::string identity;
+ for (size_t i = 8; i < 16; ++i) {
+  identity += hex[edid[i] >> 4];
+  identity += hex[edid[i] & 15];
+ }
+ return identity;
+}
 inline json reboot_capture(const topology&baseline){
  const auto boot=display_reboot::read_boot();if(!boot.record||!boot.time||baseline.paths.empty()||baseline.paths.size()>16)throw std::runtime_error("Reboot baseline unavailable");
  json devices=json::array();std::set<std::pair<DWORD,UINT32>> sources;
  std::vector<display_reboot::device> keys;
  for(const auto&p:baseline.paths){
   if(virtual_source(p)||!sources.emplace(p.sourceInfo.adapterId.LowPart,p.sourceInfo.id).second)throw std::runtime_error("Cloned/virtual reboot baseline unavailable");
-  auto d=reboot_device(p);keys.push_back(d);devices.push_back({{"adapter",d.adapter},{"monitor",d.monitor}});
+  auto d=reboot_device(p);keys.push_back(d);
+  json saved={{"adapter",d.adapter},{"monitor",d.monitor}};
+  if (auto identity=reboot_monitor_identity(d.monitor)) saved["hardwareIdentity"]=*identity;
+  devices.push_back(std::move(saved));
  }
  if(!display_reboot::match_devices(keys,keys))throw std::runtime_error("Physical identities ambiguous");
  return {{"version",1},{"bootRecord",boot.record},{"bootTime",boot.time},{"physical",devices}};
@@ -951,25 +994,59 @@ inline bool reboot_remove_owned(const json&lease){
 inline topology reboot_remap(const json&lease){
  const auto&meta=lease.at("rebootRecovery");if(meta.at("version")!=1||!meta.at("physical").is_array())throw std::runtime_error("Reboot identity metadata invalid");
  topology old{unpack<DISPLAYCONFIG_PATH_INFO>(lease.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(lease.at("modes"))};
- std::vector<display_reboot::device> saved;for(const auto&d:meta.at("physical"))saved.push_back({d.at("adapter").get<std::string>(),d.at("monitor").get<std::string>()});
- if(old.paths.size()!=saved.size()||saved.empty()||saved.size()>16)throw std::runtime_error("Reboot baseline size changed");
- const auto all=reboot_all_paths(),active=query();std::vector<DISPLAYCONFIG_PATH_INFO> selected;std::vector<display_reboot::device> present;
+ std::vector<display_reboot::device> saved;
+ std::vector<std::string> saved_hardware;
+ for(const auto&d:meta.at("physical")){
+  saved.push_back({d.at("adapter").get<std::string>(),d.at("monitor").get<std::string>()});
+  saved_hardware.push_back(d.value("hardwareIdentity", std::string{}));
+ }
+ if(old.paths.size()!=saved.size()||!display_reboot::match_devices(saved,saved))throw std::runtime_error("Reboot baseline is invalid");
+ const auto all=reboot_all_paths(),active=query();std::vector<DISPLAYCONFIG_PATH_INFO> selected;
  std::set<std::pair<std::string,UINT32>> sources;
- for(const auto&d:saved){
+ std::map<std::string, std::optional<std::string>> identities;
+ const auto hardware_identity = [&](const std::string& path) -> const std::optional<std::string>& {
+  auto [entry, inserted] = identities.try_emplace(path);
+  if (inserted) entry->second = reboot_monitor_identity(path);
+  return entry->second;
+ };
+ for(size_t i=0;i<saved.size();++i){
+  const auto& d=saved[i];
   std::optional<DISPLAYCONFIG_PATH_INFO> chosen;
-  // Prefer a current active source so a verified already-restored layout is a no-op.
-  for(const auto*set:{&active,&all})for(const auto&p:set->paths){
-   if(!p.targetInfo.targetAvailable||reboot_adapter(p)!=d.adapter)continue;
-   auto key=reboot_device(p);if(key.monitor!=d.monitor)continue;
-   if(chosen&&!same_target(*chosen,p))throw std::runtime_error("Stable monitor identity ambiguous");
-   if(!chosen&&!sources.count({d.adapter,p.sourceInfo.id}))chosen=p;
+  const auto pick = [&](auto matches_monitor) {
+   // Prefer active sources. Reject multiple matching targets even if one
+   // target's source is already used by another saved monitor.
+   std::optional<DISPLAYCONFIG_PATH_INFO> matching_target;
+   for(const auto*set:{&active,&all})for(const auto&p:set->paths){
+    if(!p.targetInfo.targetAvailable||virtual_source(p)||reboot_adapter(p)!=d.adapter)continue;
+    const auto key=reboot_device(p);
+    if(!matches_monitor(key.monitor))continue;
+    if(matching_target&&!same_target(*matching_target,p))throw std::runtime_error("Stable monitor identity ambiguous");
+    matching_target=p;
+    if(!chosen&&!sources.count({d.adapter,p.sourceInfo.id}))chosen=p;
+   }
+  };
+  const auto& persisted=saved_hardware[i];
+  pick([&](const std::string& monitor) {
+   if (monitor!=d.monitor) return false;
+   if (persisted.empty()) return true;
+   const auto& current=hardware_identity(monitor);
+   return current && *current==persisted;
+  });
+  if(!chosen){
+   const auto identity=persisted.empty()?hardware_identity(d.monitor):std::optional<std::string>{persisted};
+   if(identity) pick([&](const std::string& monitor) { return hardware_identity(monitor)==identity; });
   }
   if(!chosen)throw std::runtime_error("Saved physical monitor unavailable");
-  sources.emplace(d.adapter,chosen->sourceInfo.id);selected.push_back(*chosen);present.push_back(reboot_device(*chosen));
+  if(std::any_of(selected.begin(), selected.end(), [&](const auto& p) { return same_target(p, *chosen); }))
+   throw std::runtime_error("Saved monitors map to the same target");
+  sources.emplace(d.adapter,chosen->sourceInfo.id);selected.push_back(*chosen);
  }
- if(!display_reboot::match_devices(saved,present))throw std::runtime_error("Physical devices changed");
  // A new physical monitor or any foreign virtual active path is not ours to disable.
- for(const auto&p:active.paths){if(virtual_source(p))continue;auto d=reboot_device(p);if(std::none_of(saved.begin(),saved.end(),[&](const auto&s){return s.adapter==d.adapter&&s.monitor==d.monitor;}))throw std::runtime_error("Foreign active display prevents reboot restore");}
+ for(const auto&p:active.paths){
+  if(virtual_source(p))continue;
+  if(std::none_of(selected.begin(),selected.end(),[&](const auto& target){return same_target(p,target);}))
+   throw std::runtime_error("Foreign active display prevents reboot restore");
+ }
  topology result;
  for(std::size_t i=0;i<old.paths.size();i++){
   const auto&before=old.paths[i];auto path=selected[i];auto si=before.sourceInfo.modeInfoIdx,ti=before.targetInfo.modeInfoIdx;
