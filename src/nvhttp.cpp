@@ -31,6 +31,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "luma_start_failure.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "system_tray.h"
@@ -461,6 +462,9 @@ namespace nvhttp {
 
     launch_session->device_name = named_cert_p->name.empty() ? "ApolloDisplay"s : named_cert_p->name;
     launch_session->unique_id = named_cert_p->uuid;
+#ifdef LUMA_MANAGED_UI
+    luma::start_failure::begin(launch_session->unique_id);
+#endif
     launch_session->perm = named_cert_p->perm;
     launch_session->enable_sops = util::from_view(get_arg(args, "sops", "0"));
     launch_session->surround_info = util::from_view(get_arg(args, "surroundAudioInfo", "196610"));
@@ -1401,6 +1405,7 @@ namespace nvhttp {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
             tree.put("root.<xmlattr>.status_message", "The streaming display could not be prepared.");
+        tree.put("root.<xmlattr>.luma_error_code", luma::start_failure::request_code());
             return;
           }
 #else
@@ -1411,6 +1416,10 @@ namespace nvhttp {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
             tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
+#ifdef LUMA_MANAGED_UI
+        luma::start_failure::reject("encoderUnavailable");
+        tree.put("root.<xmlattr>.luma_error_code",luma::start_failure::request_code());
+#endif
 
             return;
           }
@@ -1436,6 +1445,10 @@ namespace nvhttp {
 
         auto err = proc::proc.execute(*app_iter, launch_session);
         if (err) {
+#ifdef LUMA_MANAGED_UI
+          if(err==503&&luma::start_failure::request_code().empty())luma::start_failure::reject("encoderUnavailable");
+          tree.put("root.<xmlattr>.luma_error_code",luma::start_failure::request_code());
+#endif
           tree.put("root.<xmlattr>.status_code", err);
           tree.put(
             "root.<xmlattr>.status_message",
@@ -1528,6 +1541,7 @@ namespace nvhttp {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "The streaming display could not be prepared.");
+        tree.put("root.<xmlattr>.luma_error_code", luma::start_failure::request_code());
         return;
       }
 #else
@@ -1546,6 +1560,10 @@ namespace nvhttp {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
+#ifdef LUMA_MANAGED_UI
+        luma::start_failure::reject("encoderUnavailable");
+        tree.put("root.<xmlattr>.luma_error_code",luma::start_failure::request_code());
+#endif
 
         return;
       }

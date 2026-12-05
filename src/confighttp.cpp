@@ -37,6 +37,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "luma_start_failure.h"
 #include "utility.h"
 #include "uuid.h"
 
@@ -643,7 +644,8 @@ namespace confighttp {
     luma::session_snapshot state;
     { std::lock_guard lock(proc::managed_session.mutex); (void)proc::proc.running(); state=proc::managed_session.snapshot(); }
     auto peers=rtsp_stream::get_all_session_uuids();
-    send_response(response, {{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
+    auto failure=luma::start_failure::snapshot();
+    send_response(response, {{"failureID",failure.id},{"failureCode",failure.code},{"failureOwner",failure.owner},{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
       {"appName",state.name},{"ownerClientID",state.owner},{"connectedClients",peers}});
   }
   void releaseLumaDisplay(resp_https_t response, req_https_t request) {

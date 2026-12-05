@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <nlohmann/json.hpp>
 #include "luma_display_guard_policy.h"
+#include "luma_start_failure.h"
 #include "platform/windows/virtual_display.h"
 
 namespace luma::display_guard {
@@ -142,19 +143,19 @@ inline void set_streaming(bool active){
 }
 inline bool begin(){try{
  if(!active_token.empty()&&current(active_token)){
-  if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return false;
+  if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return start_failure::reject("displayRestorePending");
   if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return true;
-  return launch();
+  if(launch())return true;return start_failure::reject("guardianUnavailable");
  }
- if(fs::exists(file())){log("previous recovery must finish before a new display lease");return false;}
- auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return false;}
- if(other_host_busy()){log("another host is busy; display lease refused");return false;}
- active_token=new_token();auto start=creation(GetCurrentProcess());if(!start)return false;
+ if(fs::exists(file())){log("previous recovery must finish before a new display lease");return start_failure::reject("displayLeaseBusy");}
+ auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return start_failure::reject("displayLeaseBusy");}
+ if(other_host_busy()){log("another host is busy; display lease refused");return start_failure::reject("anotherHostBusy");}
+ active_token=new_token();auto start=creation(GetCurrentProcess());if(!start)return start_failure::reject("guardianUnavailable");
  json j={{"version",1},{"token",active_token},{"pid",GetCurrentProcessId()},{"start",start},{"bound",false},{"paths",bytes(baseline.paths)},{"modes",bytes(baseline.modes)}};
  write(j);if(launch())return true;
  // No display changes have happened yet. Failure to arm is fail-closed.
- if(current(active_token))fs::remove(file());log("guardian did not arm; no topology change permitted");active_token.clear();return false;
- }catch(const std::exception&e){log(std::string("lease failed: ")+e.what());return false;}}
+ if(current(active_token))fs::remove(file());log("guardian did not arm; no topology change permitted");active_token.clear();return start_failure::reject("guardianUnavailable");
+ }catch(const std::exception&e){log(std::string("lease failed: ")+e.what());return start_failure::reject("displayUnavailable");}}
 inline bool bind_created(const SUDOVDA::VIRTUAL_DISPLAY_ADD_OUT& target,const GUID& guid){try{
  if(!owns_current_lease())return false;
  auto j=read();j["bound"]=true;

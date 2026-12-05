@@ -373,6 +373,9 @@ namespace proc {
       if (config::video.ignore_encoder_probe_failure) {
         BOOST_LOG(warning) << "Encoder probe failed, but continuing due to user configuration.";
       } else {
+#ifdef LUMA_MANAGED_UI
+        luma::start_failure::reject("encoderUnavailable");
+#endif
         return 503;
       }
     }
@@ -621,6 +624,9 @@ namespace proc {
 
   bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+    #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    luma::start_failure::begin(launch_session->unique_id);
+    #endif
     // Preparation is not an established stream. Failed retries cannot cancel recovery.
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if(this->virtual_display && !luma::display_guard::owns_current_lease()) {
@@ -636,7 +642,11 @@ namespace proc {
     }
 #endif
     bool prepared=false;
-    auto failed_prepare=util::fail_guard([&]{if(!prepared){BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display lease.";(void)release_display();}});
+    auto failed_prepare=util::fail_guard([&]{if(!prepared){
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+if(luma::start_failure::request_code().empty())luma::start_failure::reject("virtualDisplayUnavailable");
+#endif
+BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display lease.";(void)release_display();}});
     const auto render_width = launch_session->width ? launch_session->width : 1920;
     const auto render_height = launch_session->height ? launch_session->height : 1080;
 #ifdef _WIN32
@@ -769,6 +779,7 @@ namespace proc {
 
           config::video.output_name = display_device::map_display_name(this->display_name);
         } else {
+          luma::start_failure::reject("virtualDisplayUnavailable");
           BOOST_LOG(error) << "Owned virtual display is not ready; physical display configuration was not changed.";
           return false;
         }
