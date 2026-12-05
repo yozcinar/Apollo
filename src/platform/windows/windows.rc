@@ -42,3 +42,8 @@ BEGIN
     END
 END
 SuperDuperAmazing   ICON    DISCARDABLE    PROJECT_ICON_PATH
+
+#ifdef LUMA_MANAGED_UI
+// The managed Host must never silently start below administrator integrity.
+1 24 LUMA_MANAGED_MANIFEST_PATH
+#endif

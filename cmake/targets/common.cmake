@@ -4,6 +4,10 @@
 add_executable(sunshine ${SUNSHINE_TARGET_FILES})
 if(LUMA_MANAGED_UI)
     target_compile_definitions(sunshine PRIVATE LUMA_MANAGED_UI=1)
+    if(WIN32)
+        target_compile_definitions(sunshine_rc_object PRIVATE LUMA_MANAGED_UI=1
+            LUMA_MANAGED_MANIFEST_PATH="${PROJECT_SOURCE_DIR}/src/platform/windows/luma-managed.manifest")
+    endif()
 endif()
 foreach(dep ${SUNSHINE_TARGET_DEPENDENCIES})
     add_dependencies(sunshine ${dep})  # compile these before sunshine
