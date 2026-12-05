@@ -638,6 +638,7 @@ namespace proc {
       if(outer_lock)outer_lock->lock();lifecycle_lock.lock();
       managed_session.preparing_display=false;
       auto now=managed_session.snapshot();
+      if(ticket&&!ticket->token.empty()&&!luma::display_guard::active_token.empty()&&ticket->token!=luma::display_guard::active_token)return luma::start_failure::reject("displayLeaseBusy");
       if(now.session!=expected.session||now.app!=expected.app||now.owner!=expected.owner||managed_session.release_display!=expected_release)return luma::start_failure::reject("displayLeaseBusy");
       if(!release_display())return luma::start_failure::reject(recovery_failed||luma::display_guard::recovery_failed()?"displayRestoreFailed":"displayRestorePending");
       return true;

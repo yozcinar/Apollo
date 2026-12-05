@@ -667,7 +667,9 @@ namespace confighttp {
           auto ticket=luma::display_guard::pending_release();
           lock.unlock();luma::display_guard::await_release(ticket,6000);lock.lock();
           auto current=proc::managed_session.snapshot();
-          if(current.session!=state.session||current.app!=state.app||current.owner!=state.owner||!rtsp_stream::get_all_session_uuids().empty()){
+          if(current.session!=state.session||current.app!=state.app||current.owner!=state.owner||
+             proc::managed_session.preparing_display||proc::managed_session.closing||
+             !ticket||ticket->token!=luma::display_guard::active_token||!rtsp_stream::get_all_session_uuids().empty()){
             send_response(response,{{"status",true},{"outcome","changed"}});return;
           }
           if(!proc::proc.release_display()){
