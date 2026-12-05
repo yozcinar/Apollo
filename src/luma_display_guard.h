@@ -13,6 +13,7 @@
 #include <atomic>
 #include <nlohmann/json.hpp>
 #include "luma_display_guard_policy.h"
+#include "luma_display_recovery.h"
 #include "luma_start_failure.h"
 #include "config.h"
 #include "luma_display_owner.h"
@@ -164,14 +165,60 @@ inline bool dpi_write_percent(const DISPLAYCONFIG_PATH_INFO&path,int percent){
  for(int attempt=0;attempt<20;attempt++){dpi_get_packet after{};if(dpi_read(path,after)&&dpi_percent(after)==percent)return true;Sleep(25);}
  return false;
 }
-inline bool restore_session_dpi(json&lease,const topology&active){
- if(!lease.contains("dpi")||!lease["dpi"].value("dirty",false))return true;
- auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
- if(path==active.paths.end()||!dpi_source_safe(*path,active,lease)){log("DPI restoration pending: exact owned virtual source unavailable");return false;}
- const auto previous=lease["dpi"].at("previousPercent").get<int>();dpi_get_packet current{};
- if(!dpi_read(*path,current)||(dpi_percent(current)!=previous&&!dpi_write_percent(*path,previous))){log("DPI restoration pending: per-source write/readback failed");return false;}
- lease["dpi"]["dirty"]=false;write(lease);log("owned virtual DPI restored "+std::to_string(previous));return true;
+// Active-path absence is not proof of resource deletion: a target can merely
+// be disabled. Only a successful all-path enumeration can retire its DPI debt.
+inline display_recovery::target_presence owned_target_presence(const json&lease){
+ if(!lease.value("bound",false))return display_recovery::target_presence::unknown;
+ for(int attempt=0;attempt<5;attempt++){
+  UINT32 paths=0,modes=0;
+  if(GetDisplayConfigBufferSizes(QDC_ALL_PATHS,&paths,&modes)||paths>128||modes>128)return display_recovery::target_presence::unknown;
+  topology all;all.paths.resize(paths);all.modes.resize(modes);
+  auto code=QueryDisplayConfig(QDC_ALL_PATHS,&paths,all.paths.data(),&modes,all.modes.data(),nullptr);
+  if(code==ERROR_INSUFFICIENT_BUFFER||code==ERROR_GEN_FAILURE||code==ERROR_NOT_READY){Sleep(25*(attempt+1));continue;}
+  if(code)return display_recovery::target_presence::unknown;
+  all.paths.resize(paths);
+  return std::any_of(all.paths.begin(),all.paths.end(),[&](const auto&p){return owned(p,lease);})?display_recovery::target_presence::present:display_recovery::target_presence::absent;
+ }
+ return display_recovery::target_presence::unknown;
 }
+inline display_recovery::dpi_result restore_session_dpi(json&lease,const topology&active){
+ using namespace display_recovery;
+ if(!lease.contains("dpi")||!lease["dpi"].value("dirty",false))return dpi_result::not_required;
+ const auto previous=lease["dpi"].at("previousPercent").get<int>();
+ if(std::find(std::begin(dpi_scales),std::end(dpi_scales),previous)==std::end(dpi_scales))return dpi_result::pending;
+ auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
+ const bool found=path!=active.paths.end();
+ auto action=classify_target(found,found&&dpi_source_safe(*path,active,lease),found?target_presence::unknown:owned_target_presence(lease));
+ if(action==dpi_action::retire_absent){
+  lease["dpi"]["dirty"]=false;lease["dpi"]["result"]="retired_owned_target_absent";write(lease);
+  log("owned DPI obligation retired: exact target absent from all paths");return dpi_result::retired_target_absent;
+ }
+ if(action!=dpi_action::restore_active){log("DPI restoration pending: exact owned virtual source unavailable or unsafe");return dpi_result::pending;}
+ dpi_get_packet current{};
+ if(!dpi_read(*path,current)||(dpi_percent(current)!=previous&&!dpi_write_percent(*path,previous))){log("DPI restoration pending: per-source write/readback failed");return dpi_result::pending;}
+ lease["dpi"]["dirty"]=false;lease["dpi"]["result"]="restored";write(lease);log("owned virtual DPI restored "+std::to_string(previous));return dpi_result::restored;
+}
+// Production Win32 effects for the portable recovery algorithm. The caller
+// holds the existing exact lease gate and has applied the owner/stream fences.
+struct recovery_effects {
+ const std::string&token;json&lease;const topology&active;topology&baseline;
+ bool current(){return display_guard::current(token);}
+ display_recovery::dpi_result restore_dpi(){
+  try{return restore_session_dpi(lease,active);}
+  catch(const std::exception&e){log(std::string("DPI restoration pending: ")+e.what());return display_recovery::dpi_result::pending;}
+ }
+ bool restore_physical(){
+  // Validate/apply only the exact stored arrangement. No unscoped fallback.
+  if(baseline.paths.empty())return true;
+  auto flags=SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES;
+  auto code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_VALIDATE);
+  if(!code)code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_APPLY|SDC_SAVE_TO_DATABASE);
+  if(code)log("restore retry code "+std::to_string(code));
+  return code==ERROR_SUCCESS;
+ }
+ bool physical_matches(){return matches(baseline,query());}
+ void remove_owned(){display_guard::remove_owned(lease);}
+};
 
 inline bool restore(const std::string&t,bool normal){
  for(int attempt=0;attempt<40;attempt++){
@@ -184,25 +231,10 @@ inline bool restore(const std::string&t,bool normal){
    topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
    for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
    auto decision=guard_policy::decide({true,alive,normal,foreign,other_host_busy()||(alive&&stream_active(t)),own,matches(baseline,active)});
-   if(decision==guard_policy::action::already_restored){if(!restore_session_dpi(j,active))throw std::runtime_error("Owned DPI restoration pending");remove_owned(j);recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("already restored "+t);return true;}
-   if(decision==guard_policy::action::restore){
-    if(!current(t))return true;
-    if(!restore_session_dpi(j,active))throw std::runtime_error("Owned DPI restoration pending");
-    // Validate the exact stored physical arrangement before applying it. No
-    // unscoped /extend fallback may override another user's current layout.
-    LONG restore_code=ERROR_SUCCESS;
-    if(!baseline.paths.empty()){
-     auto flags=SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES;
-     auto code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_VALIDATE);
-     if(!code)code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_APPLY|SDC_SAVE_TO_DATABASE);
-     restore_code=code;
-     if(code)log("restore retry code "+std::to_string(code));
-    }
-    if(!restore_code){
-    remove_owned(j);
-    if(matches(baseline,query())){recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("restored "+t);return true;}
-    }
-   }
+   recovery_effects effects{t,j,active,baseline};
+   auto result=display_recovery::attempt(decision,effects);
+   if(result.physical_verified&&result.dpi==display_recovery::dpi_result::pending)log("physical topology verified; owned DPI restoration remains pending "+t);
+   if(result.complete){recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("restored "+t);return true;}
   }catch(const std::exception&e){log(std::string("recovery retry: ")+e.what());}
   Sleep(attempt==0?500:attempt==1?1000:attempt==2?2000:5000);
  }
