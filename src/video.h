@@ -3,6 +3,10 @@
  * @brief Declarations for video.
  */
 #pragma once
+#include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <string>
 
 // local includes
 #include "input.h"
@@ -18,6 +22,22 @@ extern "C" {
 struct AVPacket;
 
 namespace video {
+  struct quality_snapshot_t {
+    std::string outcome = "inactive", request_id, error_code;
+    int requested_bitrate = 0, applied_bitrate = 0, minimum_bitrate = 0, maximum_bitrate = 0;
+  };
+  struct quality_state_t {
+    explicit quality_state_t(int bitrate) {
+      value.outcome = "idle";
+      value.requested_bitrate = value.applied_bitrate = value.maximum_bitrate = bitrate;
+      value.minimum_bitrate = std::min(1000, bitrate);
+    }
+    std::mutex mutex;
+    quality_snapshot_t value;
+    bool refreshing = false;
+    std::chrono::steady_clock::time_point requested_at;
+  };
+
 
   /* Encoding configuration requested by remote client */
   struct config_t {
@@ -205,6 +225,8 @@ namespace video {
 
   struct encode_session_t {
     virtual ~encode_session_t() = default;
+    uint64_t emitted_packets = 0;
+    bool quality_initial_idr = false;
 
     virtual int convert(platf::img_t &img) = 0;
 
@@ -258,6 +280,15 @@ namespace video {
       }
     };
 
+    std::vector<std::pair<std::string, std::string>> owned_replacement_bytes;
+    std::vector<replace_t> owned_replacements;
+    void own_replacements(const std::vector<replace_t>& source) {
+      owned_replacement_bytes.reserve(source.size());
+      owned_replacements.reserve(source.size());
+      for (const auto& entry : source) owned_replacement_bytes.emplace_back(entry.old, entry._new);
+      for (const auto& entry : owned_replacement_bytes) owned_replacements.emplace_back(entry.first, entry.second);
+      replacements = &owned_replacements;
+    }
     std::vector<replace_t> *replacements = nullptr;
     void *channel_data = nullptr;
     bool after_ref_frame_invalidation = false;

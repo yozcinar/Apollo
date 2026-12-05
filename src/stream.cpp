@@ -353,6 +353,8 @@ namespace stream {
     config_t config;
 
     safe::mail_t mail;
+    std::shared_ptr<video::quality_state_t> quality;
+    safe::mail_raw_t::event_t<std::shared_ptr<video::quality_state_t>> quality_mail;
 
     std::shared_ptr<input::input_t> input;
 
@@ -1946,6 +1948,53 @@ namespace stream {
     audio::capture(session->mail, session->config.audio, session);
   }
 
+  static std::mutex quality_sessions_mutex;
+  static std::vector<std::weak_ptr<session_t>> quality_sessions;
+
+  video::quality_snapshot_t session_quality(const std::string& session_id, const std::string& app_uuid,
+      const std::string& owner, const std::string& request_id, int bitrate) {
+    video::quality_snapshot_t result;
+    std::lock_guard lifecycle_lock(proc::managed_session.mutex);
+    const auto current = proc::managed_session.snapshot();
+    if (current.session.empty()) return result;
+    if (owner.empty() || owner != current.owner) { result.outcome="notOwner"; return result; }
+    if (current.session!=session_id || current.app!=app_uuid) { result.outcome="changed"; return result; }
+    if (proc::managed_session.closing || proc::managed_session.preparing_display) { result.outcome="busy"; return result; }
+    std::shared_ptr<session_t> target;
+    {
+      std::lock_guard lock(quality_sessions_mutex);
+      for (auto it=quality_sessions.begin();it!=quality_sessions.end();) {
+        auto candidate=it->lock();
+        if (!candidate) {it=quality_sessions.erase(it);continue;}
+        ++it;
+        if (candidate->state.load()!=session::state_e::RUNNING || candidate->device_uuid!=owner ||
+            !candidate->display_owner.session_matches(session_id,app_uuid,owner)) continue;
+        if (target) {result.outcome="busy";return result;}
+        target=std::move(candidate);
+      }
+    }
+    if (!target || !target->quality) return result;
+    auto& state=*target->quality;
+    std::lock_guard lock(state.mutex);
+    result=state.value;
+    if (bitrate==0) return result;
+    if (bitrate<result.minimum_bitrate || bitrate>result.maximum_bitrate) {
+      result.outcome="rejected";result.error_code="bitrateOutOfRange";return result;
+    }
+    if (result.request_id==request_id) {
+      if (result.requested_bitrate!=bitrate) {result.outcome="rejected";result.error_code="requestConflict";}
+      return result;
+    }
+    if (result.outcome=="accepted") {result.outcome="busy";return result;}
+    state.value.request_id=request_id;
+    state.value.requested_bitrate=bitrate;
+    state.value.error_code.clear();
+    state.value.outcome=bitrate==state.value.applied_bitrate ? "applied" : "accepted";
+    state.refreshing=false;
+    state.requested_at=std::chrono::steady_clock::now();
+    return state.value;
+  }
+
   namespace session {
     std::atomic_uint running_sessions;
 
@@ -2190,6 +2239,10 @@ namespace stream {
       session->undo_cmds = std::move(launch_session.client_undo_cmds);
 
       session->config = config;
+      session->quality=std::make_shared<video::quality_state_t>(config.monitor.bitrate);
+      session->quality_mail=mail->event<std::shared_ptr<video::quality_state_t>>(mail::session_quality);
+      session->quality_mail->raise(session->quality);
+      { std::lock_guard lock(quality_sessions_mutex); quality_sessions.emplace_back(session); }
 
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);

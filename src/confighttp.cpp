@@ -37,6 +37,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "stream.h"
 #include "luma_display_modes.h"
 #include "luma_start_failure.h"
 #include "luma_display_guard.h"
@@ -656,6 +657,25 @@ namespace confighttp {
     auto failure=luma::start_failure::snapshot();
     send_response(response, {{"displayLeaseID",display_lease},{"failureID",failure.id},{"failureCode",failure.code},{"failureOwner",failure.owner},{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
       {"appName",state.name},{"ownerClientID",state.owner},{"connectedClients",peers}});
+  }
+  void setLumaSessionQuality(resp_https_t response, req_https_t request) {
+    if(!request->remote_endpoint().address().is_loopback()) {send_unauthorized(response,request);return;}
+    if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+    try {
+      const auto data=nlohmann::json::parse(request->content.string());
+      if(data.size()!=5)throw std::runtime_error("Invalid scope");
+      const auto session=data.at("sessionID").get<std::string>(), app=data.at("appUUID").get<std::string>(),
+        owner=data.at("ownerClientID").get<std::string>(), id=data.at("requestID").get<std::string>();
+      const int bitrate=data.at("bitrateKbps").get<int>();
+      if(session.size()!=36||app.size()!=36||owner.size()!=36||id.size()!=36||bitrate<0)
+        throw std::runtime_error("Invalid quality request");
+      const auto q=stream::session_quality(session,app,owner,id,bitrate);
+      const bool scoped=q.outcome!="inactive"&&q.outcome!="changed"&&q.outcome!="notOwner";
+      send_response(response,{{"status",scoped},{"outcome",q.outcome},{"requestID",q.request_id},
+        {"requestedBitrateKbps",q.requested_bitrate},{"appliedBitrateKbps",q.applied_bitrate},
+        {"minimumBitrateKbps",q.minimum_bitrate},{"maximumBitrateKbps",q.maximum_bitrate},
+        {"errorCode",q.error_code},{"encoderRefresh",true}});
+    }catch(const std::exception&) {bad_request(response,request,"Invalid quality request");}
   }
   void releaseLumaDisplay(resp_https_t response, req_https_t request) {
     if(!validateContentType(response,request,"application/json")||!authenticate(response,request)) return;
@@ -1744,6 +1764,7 @@ namespace confighttp {
     server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
     server.resource["^/api/luma/session/display/release$"]["POST"] = releaseLumaDisplay;
     server.resource["^/api/luma/session/end$"]["POST"] = endLumaSession;
+    server.resource["^/api/luma/session/quality$"]["POST"] = setLumaSessionQuality;
 #endif
     server.resource["^/api/apps$"]["GET"] = getApps;
     server.resource["^/api/apps$"]["POST"] = saveApp;

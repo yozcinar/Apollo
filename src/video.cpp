@@ -429,6 +429,25 @@ namespace video {
     bool force_idr = false;
   };
 
+  struct quality_refresh_t {
+    quality_refresh_t() = default;
+    quality_refresh_t(quality_refresh_t&&) = default;
+    quality_refresh_t& operator=(quality_refresh_t&&) = default;
+    ~quality_refresh_t() {
+      if (previous && state) {
+        std::lock_guard lock(state->mutex);
+        if (state->value.request_id==request_id) {
+          state->value.outcome="rejected";state->value.error_code="encoderInterrupted";state->refreshing=false;
+        }
+      }
+    }
+    std::shared_ptr<quality_state_t> state;
+    std::unique_ptr<encode_session_t> previous;
+    std::string request_id;
+    int previous_bitrate=0;
+    std::chrono::steady_clock::time_point started;
+  };
+
   struct sync_session_ctx_t {
     safe::signal_t *join_event;
     safe::mail_raw_t::event_t<bool> shutdown_event;
@@ -440,11 +459,13 @@ namespace video {
     config_t config;
     int frame_nr;
     void *channel_data;
+    std::shared_ptr<quality_state_t> quality;
   };
 
   struct sync_session_t {
     sync_session_ctx_t *ctx;
     std::unique_ptr<encode_session_t> session;
+    quality_refresh_t quality_refresh;
   };
 
   using encode_session_ctx_queue_t = safe::queue_t<sync_session_ctx_t>;
@@ -1430,6 +1451,8 @@ namespace video {
         BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
       }
 
+      if (session.quality_initial_idr && !(av_packet->flags & AV_PKT_FLAG_KEY)) continue;
+      session.quality_initial_idr = false;
       if (session.inject) {
         if (session.inject == 1) {
           auto h264 = cbs::make_sps_h264(ctx.get(), av_packet);
@@ -1459,8 +1482,9 @@ namespace video {
         packet->frame_timestamp = frame_timestamp;
       }
 
-      packet->replacements = &session.replacements;
+      packet->own_replacements(session.replacements);
       packet->channel_data = channel_data;
+      ++session.emitted_packets;
       packets->raise(std::move(packet));
     }
 
@@ -1478,10 +1502,13 @@ namespace video {
       BOOST_LOG(error) << "NvENC frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
     }
 
+    if (session.quality_initial_idr && !encoded_frame.idr) return 0;
+    session.quality_initial_idr = false;
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
     packet->channel_data = channel_data;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
+    ++session.emitted_packets;
     packets->raise(std::move(packet));
 
     return 0;
@@ -1889,6 +1916,80 @@ namespace video {
     return nullptr;
   }
 
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t&,const encoder_t&,const config_t&);
+
+  std::shared_ptr<quality_state_t> quality_from_mail(const safe::mail_t& mail) {
+    auto value=mail->event<std::shared_ptr<quality_state_t>>(mail::session_quality)->view(0ms);
+    return value ? *value : nullptr;
+  }
+
+  void retire_quality_encoder(std::unique_ptr<encode_session_t> old,const encoder_t& encoder) {
+    if (old && (encoder.flags & ASYNC_TEARDOWN)) {
+      std::thread([old=std::move(old)]() mutable {old.reset();}).detach();
+    }
+  }
+
+  void begin_quality_refresh(const std::shared_ptr<quality_state_t>& state,quality_refresh_t& pending,
+      std::unique_ptr<encode_session_t>& session,config_t& config,platf::display_t& disp,const encoder_t& encoder) {
+    if (!state || pending.previous) return;
+    int bitrate=0;std::string request;
+    {
+      std::lock_guard lock(state->mutex);
+      if (state->value.outcome!="accepted" || state->refreshing) return;
+      if (std::chrono::steady_clock::now()-state->requested_at>3s) {
+        state->value.outcome="rejected";state->value.error_code="requestExpired";return;
+      }
+      bitrate=state->value.requested_bitrate;request=state->value.request_id;state->refreshing=true;
+    }
+    auto next=config;next.bitrate=bitrate;
+    auto device=make_encode_device(disp,encoder,next);
+    auto replacement=device ? make_encode_session(&disp,encoder,next,disp.width,disp.height,std::move(device)) : nullptr;
+    auto dummy=replacement ? disp.alloc_img() : nullptr;
+    if (!replacement || !dummy || disp.dummy_img(dummy.get()) || replacement->convert(*dummy)) {
+      std::lock_guard lock(state->mutex);
+      state->value.outcome="rejected";state->value.error_code="encoderCreateFailed";state->refreshing=false;
+      return; // The existing encoder was never destroyed.
+    }
+    {
+      std::lock_guard lock(state->mutex);
+      if (std::chrono::steady_clock::now()-state->requested_at>3s) {
+        state->value.outcome="rejected";state->value.error_code="requestExpired";state->refreshing=false;return;
+      }
+    }
+    pending.state=state;pending.request_id=request;pending.previous_bitrate=config.bitrate;
+    pending.started=std::chrono::steady_clock::now();pending.previous=std::move(session);
+    session=std::move(replacement);config.bitrate=bitrate;session->quality_initial_idr=true;session->request_idr_frame();
+  }
+
+  bool rollback_quality_refresh(quality_refresh_t& pending,std::unique_ptr<encode_session_t>& session,
+      config_t& config,const encoder_t& encoder,const char* reason) {
+    if (!pending.previous) return false;
+    auto failed=std::move(session);session=std::move(pending.previous);config.bitrate=pending.previous_bitrate;
+    session->request_idr_frame();
+    {
+      std::lock_guard lock(pending.state->mutex);
+      pending.state->value.outcome="rejected";pending.state->value.error_code=reason;pending.state->refreshing=false;
+    }
+    retire_quality_encoder(std::move(failed),encoder);
+    return true;
+  }
+
+  void finish_quality_refresh(quality_refresh_t& pending,std::unique_ptr<encode_session_t>& session,
+      config_t& config,const encoder_t& encoder) {
+    if (!pending.previous) return;
+    if (session->emitted_packets>0) {
+      {
+        std::lock_guard lock(pending.state->mutex);
+        pending.state->value.applied_bitrate=config.bitrate;pending.state->value.outcome="applied";
+        pending.state->value.error_code.clear();pending.state->refreshing=false;
+      }
+      retire_quality_encoder(std::move(pending.previous),encoder);
+      BOOST_LOG(info) << "Luma quality: encoder refreshed to " << config.bitrate << " kbps; FPS unchanged";
+    } else if (std::chrono::steady_clock::now()-pending.started>2s) {
+      rollback_quality_refresh(pending,session,config,encoder,"encoderProducedNoFrame");
+    }
+  }
+
   void encode_run(
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
@@ -1904,6 +2005,8 @@ namespace video {
     if (!session) {
       return;
     }
+    auto quality=quality_from_mail(mail);
+    quality_refresh_t quality_refresh;
 
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
     // we will complete the encoder teardown in a separate thread if supported.
@@ -1979,6 +2082,7 @@ namespace video {
         break;
       }
 
+      begin_quality_refresh(quality,quality_refresh,session,config,*disp,encoder);
       bool requested_idr_frame = false;
 
       while (invalidate_ref_frames_events->peek()) {
@@ -2010,8 +2114,9 @@ namespace video {
           }
 
           if (session->convert(*img)) {
-            BOOST_LOG(error) << "Could not convert image"sv;
-            break;
+            if (!rollback_quality_refresh(quality_refresh,session,config,encoder,"encoderConvertFailed") || session->convert(*img)) {
+              BOOST_LOG(error) << "Could not convert image"sv;break;
+            }
           }
 
           if (time_diff < frame_variation_threshold) {
@@ -2027,10 +2132,12 @@ namespace video {
       }
 
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
-        BOOST_LOG(error) << "Could not encode video packet"sv;
-        break;
+        if (!rollback_quality_refresh(quality_refresh,session,config,encoder,"encoderFrameFailed") ||
+            encode(frame_nr++,*session,packets,channel_data,{})) {
+          BOOST_LOG(error) << "Could not encode video packet"sv;break;
+        }
       }
-
+      finish_quality_refresh(quality_refresh,session,config,encoder);
       session->request_normal_frame();
     }
   }
@@ -2250,16 +2357,17 @@ namespace video {
             continue;
           }
 
+          begin_quality_refresh(ctx->quality,pos->quality_refresh,pos->session,ctx->config,*disp,encoder);
           if (ctx->idr_events->peek()) {
             pos->session->request_idr_frame();
             ctx->idr_events->pop();
           }
 
           if (frame_captured && pos->session->convert(*img)) {
-            BOOST_LOG(error) << "Could not convert image"sv;
-            ctx->shutdown_event->raise(true);
-
-            continue;
+            if (!rollback_quality_refresh(pos->quality_refresh,pos->session,ctx->config,encoder,"encoderConvertFailed") ||
+                pos->session->convert(*img)) {
+              BOOST_LOG(error) << "Could not convert image"sv;ctx->shutdown_event->raise(true);continue;
+            }
           }
 
           std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
@@ -2268,12 +2376,12 @@ namespace video {
           }
 
           if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
-            BOOST_LOG(error) << "Could not encode video packet"sv;
-            ctx->shutdown_event->raise(true);
-
-            continue;
+            if (!rollback_quality_refresh(pos->quality_refresh,pos->session,ctx->config,encoder,"encoderFrameFailed") ||
+                encode(ctx->frame_nr++,*pos->session,ctx->packets,ctx->channel_data,{})) {
+              BOOST_LOG(error) << "Could not encode video packet"sv;ctx->shutdown_event->raise(true);continue;
+            }
           }
-
+          finish_quality_refresh(pos->quality_refresh,pos->session,ctx->config,encoder);
           pos->session->request_normal_frame();
 
           ++pos;
@@ -2386,6 +2494,9 @@ namespace video {
 
       auto &encoder = *chosen_encoder;
 
+      if (auto quality=quality_from_mail(mail)) {
+        std::lock_guard lock(quality->mutex);config.bitrate=quality->value.applied_bitrate;
+      }
       auto encode_device = make_encode_device(*display, encoder, config);
       if (!encode_device) {
         return;
@@ -2442,6 +2553,7 @@ namespace video {
         config,
         1,
         channel_data,
+        quality_from_mail(mail),
       });
 
       // Wait for join signal

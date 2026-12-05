@@ -38,6 +38,10 @@ namespace stream {
     std::optional<int> gcmap;
   };
 
+  // Exact managed session/client scope; zero bitrate is a read-only query.
+  video::quality_snapshot_t session_quality(const std::string& session_id, const std::string& app_uuid,
+      const std::string& owner, const std::string& request_id, int bitrate);
+
   namespace session {
     enum class state_e : int {
       STOPPED,  ///< The session is stopped
