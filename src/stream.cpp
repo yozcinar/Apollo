@@ -2070,7 +2070,24 @@ namespace stream {
       if (--running_sessions == 0) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
+#ifdef LUMA_MANAGED_UI
+          // Keep the game and display alive while the client recovers. Resume
+          // increments the epoch, invalidating this delayed display restoration.
+          std::lock_guard lock(proc::managed_session.mutex);
+          const auto state=proc::managed_session.snapshot();
+          const auto epoch=++proc::managed_session.display_epoch;
+          const bool release=proc::managed_session.release_display;
+          auto restore=[state,epoch]() {
+            std::lock_guard lock(proc::managed_session.mutex);
+            if(proc::managed_session.display_epoch!=epoch || proc::managed_session.snapshot().session!=state.session) return;
+            display_device::revert_configuration();
+          };
+          if(release) restore();
+          else task_pool.pushDelayed(restore,60s);
+          revert_display_config=false;
+#else
           proc::proc.pause();
+#endif
         } else {
           // We have no app running and also no clients anymore.
           revert_display_config = true;

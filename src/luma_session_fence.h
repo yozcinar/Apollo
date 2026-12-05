@@ -8,9 +8,11 @@ class session_fence {
  public:
   std::recursive_mutex mutex;
   bool closing = false;
+  unsigned long long display_epoch = 0;
+  bool release_display = false;
   session_snapshot current;
-  void opened(session_snapshot value) { std::lock_guard lock(mutex); current = std::move(value); }
-  void cleared() { std::lock_guard lock(mutex); current = {}; }
+  void opened(session_snapshot value) { std::lock_guard lock(mutex); ++display_epoch; release_display=false; current = std::move(value); }
+  void cleared() { std::lock_guard lock(mutex); ++display_epoch; release_display=false; current = {}; }
   session_snapshot snapshot() { std::lock_guard lock(mutex); return current; }
   end_result begin_end(const std::string &session, const std::string &app, const std::string &owner) {
     std::lock_guard lock(mutex);

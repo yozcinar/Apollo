@@ -577,13 +577,34 @@ namespace confighttp {
     send_response(response, {{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
       {"appName",state.name},{"ownerClientID",state.owner},{"connectedClients",peers}});
   }
+  void releaseLumaDisplay(resp_https_t response, req_https_t request) {
+    if(!validateContentType(response,request,"application/json")||!authenticate(response,request)) return;
+    try {
+      auto data=nlohmann::json::parse(request->content.string());
+      if(data.size()!=3) throw std::runtime_error("Invalid scope");
+      const auto peers=rtsp_stream::get_all_session_uuids();
+      std::lock_guard lock(proc::managed_session.mutex);
+      auto state=proc::managed_session.snapshot();
+      if(state.session!=data.at("sessionID").get<std::string>() || state.app!=data.at("appUUID").get<std::string>() ||
+         state.owner.empty() || state.owner!=data.at("ownerClientID").get<std::string>()) {
+        send_response(response,{{"status",true},{"outcome","changed"}});return;
+      }
+      proc::managed_session.release_display=true;
+      if(peers.empty()) {
+        ++proc::managed_session.display_epoch;
+        display_device::revert_configuration();
+      }
+      send_response(response,{{"status",true},{"outcome","released"}});
+    }catch(const std::exception &) {send_response(response,{{"status",false}});}
+  }
   void endLumaSession(resp_https_t response, req_https_t request) {
     if(!validateContentType(response,request,"application/json")||!authenticate(response,request)) return;
     try {
       auto data=nlohmann::json::parse(request->content.string());
-      if(data.size()!=3||!data.contains("sessionID")||!data.contains("appUUID")||!data.contains("ownerClientID")) throw std::runtime_error("Invalid scope");
+      if((data.size()!=3&&data.size()!=4)||(data.size()==4&&!data.contains("force"))||!data.contains("sessionID")||!data.contains("appUUID")||!data.contains("ownerClientID")) throw std::runtime_error("Invalid scope");
       const auto session=data.at("sessionID").get<std::string>(), app=data.at("appUUID").get<std::string>(), owner=data.at("ownerClientID").get<std::string>();
       if(session.size()!=36||app.size()!=36||owner.size()!=36) throw std::runtime_error("Invalid identity");
+      const bool force=data.value("force",false);
       auto result=proc::managed_session.begin_end(session,app,owner);
       std::string outcome;
       switch(result) {
@@ -595,6 +616,7 @@ namespace confighttp {
           auto finish=util::fail_guard([]{proc::managed_session.finish_end();});
           // Closing prevents execute/refresh from substituting another process.
           // Do not hold the mutex while joining stream threads (pause needs it).
+          if (!force && !proc::proc.close_gracefully()) { outcome="needsForce"; break; }
           rtsp_stream::terminate_sessions();
           proc::proc.terminate();
           display_device::revert_configuration();
@@ -1600,6 +1622,7 @@ namespace confighttp {
     server.resource["^/api/otp$"]["POST"] = getOTP;
 #ifdef LUMA_MANAGED_UI
     server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
+    server.resource["^/api/luma/session/display/release$"]["POST"] = releaseLumaDisplay;
     server.resource["^/api/luma/session/end$"]["POST"] = endLumaSession;
 #endif
     server.resource["^/api/apps$"]["GET"] = getApps;

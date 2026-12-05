@@ -611,6 +611,7 @@ namespace proc {
 
   void proc_t::resume() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+    ++managed_session.display_epoch; managed_session.release_display=false;
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 
     if (!_app.state_cmds.empty()) {
@@ -711,6 +712,19 @@ namespace proc {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
     system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
 #endif
+  }
+
+  bool proc_t::close_gracefully() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    if (_process_group.valid() && platf::process_group_running((std::uintptr_t)_process_group.native_handle())) {
+      if (!platf::request_process_group_exit((std::uintptr_t)_process_group.native_handle())) return false;
+      auto deadline = std::chrono::steady_clock::now() + 5s;
+      while (platf::process_group_running((std::uintptr_t)_process_group.native_handle())) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(100ms);
+      }
+    }
+    return true;
   }
 
   void proc_t::terminate(bool immediate, bool needs_refresh) {

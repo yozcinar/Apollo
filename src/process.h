@@ -140,6 +140,7 @@ namespace proc {
     boost::process::v1::environment get_env();
     void resume();
     void pause();
+    bool close_gracefully();
     void terminate(bool immediate = false, bool needs_refresh = true);
 
   private:
