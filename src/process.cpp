@@ -745,6 +745,9 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       if(unchanged){
         launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
         config::video.output_name=display_device::map_display_name(this->display_name);
+#ifdef LUMA_MANAGED_UI
+        if(!luma::display_guard::apply_session_dpi(render_width))return false;
+#endif
         _launch_session=launch_session;if(!place_adopted())return false;prepared=true;return true;
       }
 #ifdef LUMA_MANAGED_UI
@@ -772,6 +775,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           if(exact){
             launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
             config::video.output_name=display_device::map_display_name(this->display_name);
+            if(!luma::display_guard::apply_session_dpi(render_width))return false;
             display_device::reset_persistence();_launch_session=launch_session;if(!place_adopted())return false;prepared=true;
             luma::display_guard::log("in-place mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(fps)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
             return true;
@@ -963,6 +967,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           (unsigned long long)path.targetInfo.refreshRate.Numerator*1000==(unsigned long long)hz*path.targetInfo.refreshRate.Denominator;
       }
       if(!verified)return luma::start_failure::reject("displayModeUnavailable");
+      if(!luma::display_guard::apply_session_dpi(render_width))return false;
       luma::display_guard::log("post-topology mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(hz)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
 #endif
     }

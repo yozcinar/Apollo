@@ -8,6 +8,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <cwctype>
 #include <memory>
 #include <atomic>
 #include <nlohmann/json.hpp>
@@ -130,6 +131,48 @@ inline void retry_recovery(){try{
  STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION info{};
  if(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,root().c_str(),&startup,&info)){CloseHandle(info.hThread);CloseHandle(info.hProcess);log("independent recovery retry requested "+t);}
  }catch(const std::exception&e){log(std::string("recovery retry unavailable: ")+e.what());}}
+// Windows exposes no documented per-source DPI setter. These private packets
+// are guarded by ABI sizes, a successful read, supported range and readback.
+// The live read-only probe on ownPC verified their layout (2026-10-22).
+// No global SPI/registry fallback is permitted. Only the exact leased SudoVDA
+// source is eligible, and a shared/cloned physical source is always refused.
+struct dpi_get_packet {DISPLAYCONFIG_DEVICE_INFO_HEADER header;int minimum,current,maximum;};
+struct dpi_set_packet {DISPLAYCONFIG_DEVICE_INFO_HEADER header;int relative;};
+static_assert(sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER)==20&&sizeof(dpi_get_packet)==32&&sizeof(dpi_set_packet)==24,"DPI packet ABI changed");
+inline constexpr int dpi_scales[]={100,125,150,175,200,225,250,300,350,400,450,500};
+inline int dpi_percent(const dpi_get_packet&value){int index=-value.minimum+value.current;return value.minimum<=0&&value.maximum>=0&&index>=0&&index<(int)std::size(dpi_scales)?dpi_scales[index]:0;}
+inline bool dpi_source_safe(const DISPLAYCONFIG_PATH_INFO&path,const topology&active,const json&lease){
+ if(!owned(path,lease)||!virtual_source(path))return false;
+ DISPLAYCONFIG_TARGET_DEVICE_NAME target{};target.header={DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,sizeof(target),path.targetInfo.adapterId,path.targetInfo.id};
+ if(DisplayConfigGetDeviceInfo(&target.header))return false;
+ std::wstring hardware=target.monitorDevicePath;std::transform(hardware.begin(),hardware.end(),hardware.begin(),::towupper);
+ if(hardware.rfind(L"\\\\?\\DISPLAY#SMKD1CE#",0)!=0)return false;
+ for(const auto&other:active.paths)if(!same_target(path,other)&&other.sourceInfo.adapterId.LowPart==path.sourceInfo.adapterId.LowPart&&other.sourceInfo.adapterId.HighPart==path.sourceInfo.adapterId.HighPart&&other.sourceInfo.id==path.sourceInfo.id)return false;
+ return true;
+}
+inline bool dpi_read(const DISPLAYCONFIG_PATH_INFO&path,dpi_get_packet&value){
+ value={};value.header={(DISPLAYCONFIG_DEVICE_INFO_TYPE)-3,sizeof(value),path.sourceInfo.adapterId,path.sourceInfo.id};
+ return DisplayConfigGetDeviceInfo(&value.header)==ERROR_SUCCESS&&dpi_percent(value)!=0;
+}
+inline bool dpi_write_percent(const DISPLAYCONFIG_PATH_INFO&path,int percent){
+ dpi_get_packet before{};if(!dpi_read(path,before))return false;
+ auto at=std::find(std::begin(dpi_scales),std::end(dpi_scales),percent);if(at==std::end(dpi_scales))return false;
+ int relative=(int)(at-std::begin(dpi_scales))+before.minimum;
+ if(relative<before.minimum||relative>before.maximum)return false;
+ dpi_set_packet value{};value.header={(DISPLAYCONFIG_DEVICE_INFO_TYPE)-4,sizeof(value),path.sourceInfo.adapterId,path.sourceInfo.id};value.relative=relative;
+ if(DisplayConfigSetDeviceInfo(&value.header)!=ERROR_SUCCESS)return false;
+ for(int attempt=0;attempt<20;attempt++){dpi_get_packet after{};if(dpi_read(path,after)&&dpi_percent(after)==percent)return true;Sleep(25);}
+ return false;
+}
+inline bool restore_session_dpi(json&lease,const topology&active){
+ if(!lease.contains("dpi")||!lease["dpi"].value("dirty",false))return true;
+ auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
+ if(path==active.paths.end()||!dpi_source_safe(*path,active,lease)){log("DPI restoration pending: exact owned virtual source unavailable");return false;}
+ const auto previous=lease["dpi"].at("previousPercent").get<int>();dpi_get_packet current{};
+ if(!dpi_read(*path,current)||(dpi_percent(current)!=previous&&!dpi_write_percent(*path,previous))){log("DPI restoration pending: per-source write/readback failed");return false;}
+ lease["dpi"]["dirty"]=false;write(lease);log("owned virtual DPI restored "+std::to_string(previous));return true;
+}
+
 inline bool restore(const std::string&t,bool normal){
  for(int attempt=0;attempt<40;attempt++){
   recovery_status(t,"retrying",attempt+1);
@@ -141,9 +184,10 @@ inline bool restore(const std::string&t,bool normal){
    topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
    for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
    auto decision=guard_policy::decide({true,alive,normal,foreign,other_host_busy()||(alive&&stream_active(t)),own,matches(baseline,active)});
-   if(decision==guard_policy::action::already_restored){remove_owned(j);recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("already restored "+t);return true;}
+   if(decision==guard_policy::action::already_restored){if(!restore_session_dpi(j,active))throw std::runtime_error("Owned DPI restoration pending");remove_owned(j);recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("already restored "+t);return true;}
    if(decision==guard_policy::action::restore){
     if(!current(t))return true;
+    if(!restore_session_dpi(j,active))throw std::runtime_error("Owned DPI restoration pending");
     // Validate the exact stored physical arrangement before applying it. No
     // unscoped /extend fallback may override another user's current layout.
     LONG restore_code=ERROR_SUCCESS;
@@ -246,6 +290,20 @@ inline bool launch(){
  CloseHandle(info.hThread);child.reset(info.hProcess);HANDLE waits[]={ready_event.value,child.value};return WaitForMultipleObjects(2,waits,FALSE,2000)==WAIT_OBJECT_0;
 }
 inline bool owns_current_lease(){return !active_token.empty()&&current(active_token);}
+inline bool apply_session_dpi(int width){try{
+ const int percent=width==1512?100:width==2268?150:width==3024?200:0;if(!percent)return true;
+ if(!owns_current_lease())return start_failure::reject("displayScaleUnavailable");
+ lease_gate operation(active_token);if(!operation.locked||!owns_current_lease())return start_failure::reject("displayRestorePending");
+ auto lease=read();auto active=query();auto path=std::find_if(active.paths.begin(),active.paths.end(),[&](const auto&p){return owned(p,lease);});
+ if(path==active.paths.end()||!dpi_source_safe(*path,active,lease))return start_failure::reject("displayScaleUnavailable");
+ dpi_get_packet before{};if(!dpi_read(*path,before))return start_failure::reject("displayScaleUnavailable");
+ if(dpi_percent(before)==percent){log("owned virtual DPI already correct "+std::to_string(percent));return true;}
+ if(!lease.contains("dpi")||!lease["dpi"].value("dirty",false))lease["dpi"]={{"previousPercent",dpi_percent(before)},{"dirty",true}};
+ lease["dpi"]["requestedPercent"]=percent;write(lease); // durable intent before the first scaling mutation
+ if(!dpi_write_percent(*path,percent))return start_failure::reject("displayScaleUnavailable");
+ log("owned virtual DPI verified "+std::to_string(percent)+" width="+std::to_string(width));return true;
+ }catch(const std::exception&e){log(std::string("owned virtual DPI unavailable: ")+e.what());return start_failure::reject("displayScaleUnavailable");}}
+
 inline bool set_streaming(bool active,const luma::display_owner&owner){
  if(!owns_current_lease()||!matches_owner(owner)){log("ignored stale stream transition session="+owner.session+" stream="+owner.stream);return false;}
  if(active&&release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return false;
