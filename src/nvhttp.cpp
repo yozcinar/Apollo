@@ -1820,7 +1820,7 @@ namespace nvhttp {
 
 #ifdef LUMA_MANAGED_UI
         if (no_active_sessions) {
-          if (!proc::proc.prepare_display(launch_session)) {
+          if (!proc::proc.prepare_display(launch_session, nullptr, true)) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
             tree.put("root.<xmlattr>.status_message", "The streaming display could not be prepared.");
@@ -1980,7 +1980,7 @@ namespace nvhttp {
 
 #ifdef LUMA_MANAGED_UI
     if (no_active_sessions) {
-      if (!proc::proc.prepare_display(launch_session)) {
+      if (!proc::proc.prepare_display(launch_session, nullptr, true)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "The streaming display could not be prepared.");

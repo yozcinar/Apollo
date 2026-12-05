@@ -139,7 +139,7 @@ namespace proc {
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
     boost::process::v1::environment get_env();
-    bool prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock = nullptr);
+    bool prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock = nullptr, bool resuming_game = false);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     bool release_managed_display(const luma::display_owner& owner);
 #endif

@@ -32,6 +32,7 @@
 #include "logging.h"
 #include "platform/common.h"
 #include "process.h"
+#include "luma_game_placement.h"
 #include "nvhttp.h"
 #include "luma_display_modes.h"
 #include "httpcommon.h"
@@ -755,7 +756,7 @@ namespace proc {
     return 0;
   }
 
-  bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock) {
+  bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock, bool resuming_game) {
     if(!luma::driver_gate::available())return luma::start_failure::reject("driverBusy");
 
     std::unique_lock lifecycle_lock(managed_session.mutex);
@@ -813,7 +814,67 @@ namespace proc {
 #endif
     auto place_adopted=[&](){
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-      if(!_adopted_game.empty()&&!luma::game_process::place(_adopted_game,platf::from_utf8(this->display_name)))return luma::start_failure::reject("gameWindowUnavailable");
+      using games_t=std::vector<luma::game_process::identity>;
+      const auto context=luma::game_placement::classify(launch_session->input_only,resuming_game,!_app.cmd.empty(),
+        !_adopted_game.empty(),_process.valid(),luma_group_has_processes(_process_group),!_app.detached.empty());
+      bool target_found=false,candidate_found=false,verified=false;
+      const char* why="notRequired";
+      auto current_owner=[&](){return luma::game_placement::owner_current(managed_session.snapshot(),owner_state,_app.uuid,
+        launch_session->unique_id,launch_session->display_owner,nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id));};
+      auto resolve=[&](){
+        games_t games;why="candidateUnavailable";if(!current_owner()){why="ownerChanged";return games;}
+        const auto catalog=luma::game_process::catalog(_app.uuid,_app.cmd);
+        if(catalog.paths.empty())return games;
+        if(_process.valid()){
+          auto handle=_process.native_handle();auto path=luma::game_process::image(handle);
+          if(luma::game_placement::game_image(catalog.paths,path,luma::game_process::same_path)){
+            luma::game_process::identity game{(DWORD)_process.id(),luma::game_process::creation(handle),path};
+            if(luma::game_process::alive(game))games.push_back(std::move(game));
+          }
+        }
+        if(games.empty()){
+          auto observed=luma::game_process::observe(catalog.paths);
+          // Indirect launchers use the existing exact-path, same-OS-session
+          // catalog supplier. Ambiguous instances never select an arbitrary PID.
+          games=luma::game_placement::candidates(games,observed.games,observed.valid);
+        }
+        return games;
+      };
+      auto place=[&](const games_t&games){
+        candidate_found=!games.empty();why="ownerChanged";
+        if(!current_owner())return false;
+        if(!_adopted_game.empty()){
+          auto now=managed_session.snapshot();
+          if(now.session!=_adopted_scope.session||now.app!=_adopted_scope.app||now.owner!=_adopted_scope.owner)return false;
+        }
+        const auto token=luma::display_guard::active_token;
+        luma::display_guard::lease_gate gate(token);why="targetUnavailable";
+        auto still_current=[&](){return luma::game_placement::operation_current(gate.locked,current_owner(),luma::display_guard::active_token==token,
+          luma::display_guard::matches_owner(launch_session->display_owner),luma::display_guard::owns_current_lease());};
+        if(!still_current())return false;
+        auto target=[&](){
+          std::wstring name;if(!still_current())return name;
+          const auto lease=luma::display_guard::read();
+          const auto&owner=launch_session->display_owner;
+          if(!luma::game_placement::lease_current(lease,token,owner))return name;
+          const auto topology=luma::display_guard::query();
+          const int width=launch_session->width?launch_session->width:1920,height=launch_session->height?launch_session->height:1080;
+          const int fps=launch_session->fps<1000?launch_session->fps*1000:launch_session->fps;
+          name=luma::game_placement::target_name(topology,lease,width,height,fps,luma::display_guard::owned,luma::display_guard::source_name);
+          return still_current()?name:std::wstring{};
+        };
+        const auto name=target();target_found=!name.empty();if(!target_found)return false;
+        why="placementUnverified";
+        if(!luma::game_process::place(games,name,still_current))return false;
+        verified=still_current()&&target()==name;why=verified?"verified":"targetChanged";return verified;
+      };
+      bool okay=false;
+      try{okay=luma::game_placement::prepare(context,_adopted_game,resolve,place);}
+      catch(...){why="verificationUnavailable";}
+      luma::display_guard::log(std::string("game placement context=")+(context==luma::game_placement::context::desktop?"desktop":resuming_game?"resume":"initial")+
+        " targetFound="+(target_found?"true":"false")+" candidateFound="+(candidate_found?"true":"false")+
+        " verified="+(verified?"true":"false")+" reason="+why);
+      if(!okay)return luma::start_failure::reject("gameWindowUnavailable");
 #endif
       return true;
     };

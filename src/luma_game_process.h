@@ -72,27 +72,32 @@ struct monitor_search {std::wstring name;HMONITOR monitor=nullptr;RECT work{};};
 inline BOOL CALLBACK monitor_callback(HMONITOR m,HDC,LPRECT,LPARAM argument){auto&s=*(monitor_search*)argument;MONITORINFOEXW info{};info.cbSize=sizeof(info);if(GetMonitorInfoW(m,&info)&&same_path(info.szDevice,s.name)){s.monitor=m;s.work=info.rcWork;return FALSE;}return TRUE;}
 struct windows {DWORD pid;std::vector<HWND> values;};
 inline BOOL CALLBACK window_callback(HWND w,LPARAM argument){auto&list=*(windows*)argument;DWORD pid=0;GetWindowThreadProcessId(w,&pid);if(pid==list.pid&&IsWindowVisible(w)&&!GetWindow(w,GW_OWNER)&&!(GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_TOOLWINDOW))list.values.push_back(w);return TRUE;}
-inline bool place(const std::vector<identity>&games,const std::wstring&display){
+template<class Revalidate>
+inline bool place(const std::vector<identity>&games,const std::wstring&display,Revalidate revalidate){
  monitor_search target{display};EnumDisplayMonitors(nullptr,nullptr,monitor_callback,(LPARAM)&target);if(!target.monitor)return false;
  bool any=false;
  for(const auto&game:games){
   if(!alive(game))continue;
   windows list{game.pid,{}};EnumWindows(window_callback,(LPARAM)&list);
   for(HWND window:list.values){
+   auto same_window=[&](){DWORD pid=0;return IsWindow(window)&&GetWindowThreadProcessId(window,&pid)&&pid==game.pid&&alive(game);};
+   if(!revalidate()||!same_window())return false;
    RECT rect{};if(!GetWindowRect(window,&rect))continue;
-   if(IsIconic(window))ShowWindowAsync(window,SW_RESTORE);
+   if(IsIconic(window)){if(!revalidate()||!same_window())return false;ShowWindowAsync(window,SW_RESTORE);}
    if(MonitorFromWindow(window,MONITOR_DEFAULTTONULL)!=target.monitor){
     int width=std::min<LONG>(rect.right-rect.left,target.work.right-target.work.left),height=std::min<LONG>(rect.bottom-rect.top,target.work.bottom-target.work.top);
+    if(!revalidate()||!same_window())return false;
     if(!SetWindowPos(window,nullptr,target.work.left,target.work.top,width,height,SWP_NOACTIVATE|SWP_NOZORDER|SWP_ASYNCWINDOWPOS))return false;
    }
    bool verified=false;
-   for(int attempt=0;attempt<10;attempt++){if(alive(game)&&MonitorFromWindow(window,MONITOR_DEFAULTTONULL)==target.monitor){verified=true;break;}Sleep(25);}
+   for(int attempt=0;attempt<10;attempt++){if(revalidate()&&same_window()&&MonitorFromWindow(window,MONITOR_DEFAULTTONULL)==target.monitor){verified=true;break;}Sleep(25);}
    if(!verified)return false;
    any=true;
   }
  }
  return any;
 }
+inline bool place(const std::vector<identity>&games,const std::wstring&display){return place(games,display,[]{return true;});}
 inline bool close(const std::vector<identity>&games,bool force){
  bool okay=true;
  for(const auto&game:games){
