@@ -483,16 +483,23 @@ public:
                 e.value.state == "streaming");
     return false;
   }
-  struct blocked_cleanup {std::string client, operation, session;};
-  // Operations whose cleanup was left 'blocked' (a restart blocks every in-flight start, or a cleanup that could
-  // not be proved). They count as unresolved, so every later Begin answers busy until something settles them.
-  std::vector<blocked_cleanup> blocked_cleanups() const {
+  struct settleable_start {std::string client, operation, session, app, stream; bool blocked = false;};
+  // Starts that no longer represent work in flight but still make every Begin answer busy: a cleanup left 'blocked'
+  // (a restart blocks every in-flight start) and 'streaming' starts, which nothing resolves when their stream ends.
+  std::vector<settleable_start> settleable_starts() const {
     std::lock_guard lock(state_mutex_);
-    std::vector<blocked_cleanup> found;
+    std::vector<settleable_start> found;
     for (const auto &client : published_)
-      for (const auto &e : client.second.records)
-        if (e.value.state == "cancelling" && e.value.cleanup == "blocked" && e.value.cancellation_requested)
-          found.push_back({client.first, e.intent.operation, e.value.session});
+      for (const auto &e : client.second.records) {
+        const bool blocked = e.value.state == "cancelling" && e.value.cleanup == "blocked" && e.value.cancellation_requested;
+        if (blocked || e.value.state == "streaming")
+          found.push_back({client.first, e.intent.operation, e.value.session, e.value.app, e.stream, blocked});
+      }
+    return found;
+  }
+  std::vector<settleable_start> blocked_cleanups() const {
+    auto found = settleable_starts();
+    found.erase(std::remove_if(found.begin(), found.end(), [](const settleable_start &s) { return !s.blocked; }), found.end());
     return found;
   }
   bool has_active() const {

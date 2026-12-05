@@ -1327,6 +1327,8 @@ namespace nvhttp {
       const auto app=std::find_if(apps.begin(),apps.end(),[&](const auto& app){return app.id==q.app_id;});
       if(app==apps.end()||q.app_id==std::to_string(proc::input_only_app_id)||q.app_id==std::to_string(proc::terminate_app_id))return failure("invalid");
       if(q.kind=="resume") {
+        q.expected_session=luma::start_intent::lower_uuid(q.expected_session);
+        q.expected_app=luma::start_intent::lower_uuid(q.expected_app);
         std::lock_guard lock(proc::managed_session.mutex);auto current=proc::managed_session.snapshot();
         if(current.owner!=*client||luma::start_intent::lower_uuid(current.session)!=q.expected_session||luma::start_intent::lower_uuid(current.app)!=q.expected_app||current.app!=app->uuid)return failure("unauthorized");
       }
@@ -1336,8 +1338,18 @@ namespace nvhttp {
         std::string live_session;
         {std::lock_guard lock(proc::managed_session.mutex);live_session=proc::managed_session.snapshot().session;}
         const bool game_running=!proc::proc.get_running_app_uuid().empty();
-        for(const auto& stale:journal->blocked_cleanups())
-          if(stale.session!=live_session)(void)journal->finish(stale.client,stale.operation,true,game_running,"none");
+        const bool streaming_now=rtsp_stream::active_or_draining();
+        for(const auto& stale:journal->settleable_starts()){
+          // A blocked cleanup of a session that no longer exists, or a start whose stream already ended: nothing is
+          // in flight for it, yet it would make every Begin (including Continue) answer busy.
+          if(!(stale.blocked?stale.session!=live_session:!streaming_now))continue;
+          if(!stale.blocked){const auto intent=journal->intent(stale.client,stale.operation);if(!intent)continue;(void)journal->cancel(stale.client,stale.operation,intent->expected);}
+          if(journal->finish(stale.client,stale.operation,true,game_running,"none").cleanup=="verified"){
+            std::lock_guard lock(proc::managed_session.mutex);
+            proc::managed_session.start_effects.release_terminal({stale.operation,stale.client,stale.session,stale.app,stale.stream});
+            proc::managed_session.finish_start_operation(stale.operation);
+          }
+        }
       }
       // No lifecycle/guardian lock survives across the durable writer.
       result=journal->begin(std::move(q));
@@ -1500,12 +1512,12 @@ namespace nvhttp {
     const auto op=luma::start_intent::query_operation(get_arg(args,"uuid",""),args.count("uuid"));
     if(op.empty()){error="unsupported";return false;}
     auto intent=journal->intent(cert->uuid,op);auto prior=journal->query(cert->uuid,op);
-    if(!intent||intent->kind!=kind||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
+    if(!intent||(intent->kind!=kind&&!(kind=="resume"&&intent->kind=="play"))||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
     std::unique_lock lifecycle(proc::managed_session.mutex);
     auto current=proc::managed_session.snapshot();
     if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||proc::managed_session.start_pending()){error="busy";return false;}
     if(!current.session.empty()&&(current.owner!=cert->uuid||current.app!=app_uuid)){error="sessionChanged";return false;}
-    if(kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
+    if(intent->kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
     auto session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
     launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
     launch->stream_options=intent->stream_options;
