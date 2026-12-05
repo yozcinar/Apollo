@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include "luma_display_guard_policy.h"
 #include "luma_start_failure.h"
+#include "config.h"
 #include "platform/windows/virtual_display.h"
 
 namespace luma::display_guard {
@@ -46,7 +47,32 @@ inline json read(){std::ifstream input(file(),std::ios::binary);if(!input)throw 
 inline void write(const json&j){fs::create_directories(file().parent_path());auto temporary=file();temporary+=L".tmp";{std::ofstream output(temporary,std::ios::binary|std::ios::trunc);output<<j.dump();output.flush();if(!output)throw std::runtime_error("Display lease could not be saved");}if(!MoveFileExW(temporary.c_str(),file().c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Display lease could not be committed");}
 inline bool current(const std::string&t){try{return read().at("token")==t;}catch(...){return false;}}
 inline bool owner_identity(HANDLE owner,const json&j){if(creation(owner)!=j.at("start").get<unsigned long long>())return false;wchar_t name[32768]{};DWORD length=32768;if(!QueryFullProcessImageNameW(owner,0,name,&length))return false;auto expected=(root()/L"sunshine.exe").wstring();return CompareStringOrdinal(name,(int)length,expected.c_str(),(int)expected.size(),TRUE)==CSTR_EQUAL;}
-inline bool other_host_busy(){auto session=WinHttpOpen(L"Luma display recovery",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0);if(!session)return true;WinHttpSetTimeouts(session,500,500,500,500);auto connection=WinHttpConnect(session,L"127.0.0.1",47989,0);auto request=connection?WinHttpOpenRequest(connection,L"GET",L"/serverinfo",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0):nullptr;std::string body;bool responded=request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr);if(responded){char buffer[4096];DWORD count=0;while(body.size()<8192&&WinHttpReadData(request,buffer,sizeof(buffer),&count)&&count)body.append(buffer,count);}if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return responded&&body.find("SUNSHINE_SERVER_FREE")==std::string::npos;}
+// The standalone guardian runs before config initialization; persist the actual
+// owner port in its lease. Foreign endpoints are explicit private configuration,
+// never a hard-coded Apollo port and never this Host itself.
+inline std::vector<unsigned short> other_host_ports(){
+ unsigned short own=config::sunshine.port;
+ if(fs::exists(file()))own=read().value("ownerPort",own);
+ std::ifstream input(root()/L"config"/L"display-guard-hosts.json");
+ if(!input)return {};
+ json settings;input>>settings;auto ports=settings.at("otherHostPorts").get<std::vector<unsigned int>>();
+ if(ports.size()>16)throw std::runtime_error("Too many configured Host ports");
+ std::vector<unsigned short> result;
+ for(auto port:ports){
+  if(!port||port>65535)throw std::runtime_error("Invalid configured Host port");
+  if(port==own){log("skip own Host port "+std::to_string(port));continue;}
+  if(std::find(result.begin(),result.end(),port)==result.end())result.push_back((unsigned short)port);
+ }
+ return result;
+}
+inline bool probe_host_busy(unsigned short port){auto session=WinHttpOpen(L"Luma display recovery",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0);if(!session)return true;WinHttpSetTimeouts(session,500,500,500,500);auto connection=WinHttpConnect(session,L"127.0.0.1",port,0);auto request=connection?WinHttpOpenRequest(connection,L"GET",L"/serverinfo",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0):nullptr;std::string body;bool responded=request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr);if(responded){char buffer[4096];DWORD count=0;while(body.size()<8192&&WinHttpReadData(request,buffer,sizeof(buffer),&count)&&count)body.append(buffer,count);}if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return responded&&body.find("SUNSHINE_SERVER_FREE")==std::string::npos;}
+inline bool other_host_busy(){
+ for(auto port:other_host_ports()){
+  log("probe other Host port "+std::to_string(port));
+  if(probe_host_busy(port))return true;
+ }
+ return false;
+}
 inline void remove_owned(const json&j){if(!j.value("bound",false))return;auto raw=j.at("guid").get<std::vector<unsigned char>>();if(raw.size()!=sizeof(GUID))return;GUID guid;memcpy(&guid,raw.data(),sizeof(guid));handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));if(driver.value!=INVALID_HANDLE_VALUE&&SUDOVDA::CheckProtocolCompatible(driver.value))(void)SUDOVDA::RemoveVirtualDisplay(driver.value,guid);}
 inline bool stream_active(const std::string&t){handle event(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));return event.value&&WaitForSingleObject(event.value,0)==WAIT_OBJECT_0;}
 inline bool restore(const std::string&t,bool normal){
@@ -151,7 +177,7 @@ inline bool begin(){try{
  auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return start_failure::reject("displayLeaseBusy");}
  if(other_host_busy()){log("another host is busy; display lease refused");return start_failure::reject("anotherHostBusy");}
  active_token=new_token();auto start=creation(GetCurrentProcess());if(!start)return start_failure::reject("guardianUnavailable");
- json j={{"version",1},{"token",active_token},{"pid",GetCurrentProcessId()},{"start",start},{"bound",false},{"paths",bytes(baseline.paths)},{"modes",bytes(baseline.modes)}};
+ json j={{"version",1},{"token",active_token},{"pid",GetCurrentProcessId()},{"start",start},{"ownerPort",config::sunshine.port},{"bound",false},{"paths",bytes(baseline.paths)},{"modes",bytes(baseline.modes)}};
  write(j);if(launch())return true;
  // No display changes have happened yet. Failure to arm is fail-closed.
  if(current(active_token))fs::remove(file());log("guardian did not arm; no topology change permitted");active_token.clear();return start_failure::reject("guardianUnavailable");
