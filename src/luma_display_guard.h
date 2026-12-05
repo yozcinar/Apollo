@@ -14,6 +14,7 @@
 #include "luma_display_guard_policy.h"
 #include "luma_start_failure.h"
 #include "config.h"
+#include "luma_display_owner.h"
 #include "platform/windows/virtual_display.h"
 
 namespace luma::display_guard {
@@ -35,6 +36,13 @@ inline void log(const std::string &message){try{
 inline unsigned long long creation(HANDLE process){FILETIME start,end,kernel,user;if(!GetProcessTimes(process,&start,&end,&kernel,&user))return 0;ULARGE_INTEGER i;i.LowPart=start.dwLowDateTime;i.HighPart=start.dwHighDateTime;return i.QuadPart;}
 inline bool token_valid(const std::string&s){return s.size()==32&&std::all_of(s.begin(),s.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});}
 inline std::wstring event_name(const std::string&t,const wchar_t*suffix){return L"Local\\Luma-Test-Display-"+std::wstring(t.begin(),t.end())+suffix;}
+// Transfer and restore serialize on the old lease. No check/apply gap may
+// restore physical topology after a successor has claimed the virtual display.
+struct lease_gate {
+ handle mutex;bool locked=false;
+ explicit lease_gate(const std::string&t){mutex.reset(CreateMutexW(nullptr,FALSE,event_name(t,L"-operation").c_str()));if(mutex.value){auto reason=WaitForSingleObject(mutex.value,1000);locked=reason==WAIT_OBJECT_0||reason==WAIT_ABANDONED;}}
+ ~lease_gate(){if(locked)ReleaseMutex(mutex.value);}
+};
 inline std::string new_token(){GUID g;if(BCryptGenRandom(nullptr,(PUCHAR)&g,sizeof(g),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0)throw std::runtime_error("Lease identity unavailable");const char* hex="0123456789abcdef";std::string s;for(auto c:std::vector<unsigned char>((unsigned char*)&g,(unsigned char*)&g+sizeof(g))){s+=hex[c>>4];s+=hex[c&15];}return s;}
 template<class T> inline std::vector<unsigned char> bytes(const std::vector<T>&v){auto p=reinterpret_cast<const unsigned char*>(v.data());return v.empty()?std::vector<unsigned char>{}:std::vector<unsigned char>(p,p+v.size()*sizeof(T));}
 template<class T> inline std::vector<T> unpack(const json&j){auto v=j.get<std::vector<unsigned char>>();if(v.size()%sizeof(T)||v.size()/sizeof(T)>128)throw std::runtime_error("Invalid display snapshot");std::vector<T> result(v.size()/sizeof(T));if(!v.empty())memcpy(result.data(),v.data(),v.size());return result;}
@@ -83,7 +91,7 @@ inline bool other_host_busy(){
 }
 inline void remove_owned(const json&j){if(!j.value("bound",false))return;auto raw=j.at("guid").get<std::vector<unsigned char>>();if(raw.size()!=sizeof(GUID))return;GUID guid;memcpy(&guid,raw.data(),sizeof(guid));handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));if(driver.value!=INVALID_HANDLE_VALUE&&SUDOVDA::CheckProtocolCompatible(driver.value))(void)SUDOVDA::RemoveVirtualDisplay(driver.value,guid);}
 struct heartbeat_page {
- handle mapping;volatile LONG64* value=nullptr;
+ handle mapping;volatile LONG64* value=nullptr;luma::display_owner owner;
  ~heartbeat_page(){if(value)UnmapViewOfFile((void*)value);}
 };
 inline std::shared_ptr<heartbeat_page> heartbeat_state;
@@ -100,7 +108,7 @@ inline bool heartbeat_fresh(const std::shared_ptr<heartbeat_page>&page){
 }
 // Updated by actual video progress, not an unrelated watchdog thread. Keeping
 // the process alive while capture/sending stalls must not mask a sick Host.
-inline void heartbeat(){auto page=std::atomic_load(&heartbeat_state);if(page)InterlockedExchange64(page->value,(LONG64)GetTickCount64());}
+inline void heartbeat(const luma::display_owner&owner){auto page=std::atomic_load(&heartbeat_state);if(page&&page->owner==owner)InterlockedExchange64(page->value,(LONG64)GetTickCount64());}
 inline bool stream_active(const std::string&t){handle event(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));return event.value&&WaitForSingleObject(event.value,0)==WAIT_OBJECT_0&&heartbeat_fresh(open_heartbeat(t,false));}
 
 inline fs::path recovery_file(){return root()/L"config"/L"display-recovery.json";}
@@ -127,6 +135,8 @@ inline bool restore(const std::string&t,bool normal){
   recovery_status(t,"retrying",attempt+1);
   if(!current(t)){log("skip replaced lease "+t);return true;}
   try{
+   lease_gate gate(t);if(!gate.locked)throw std::runtime_error("Display lease operation busy");
+   if(!current(t))return true;
    auto j=read();handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
    topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
    for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
@@ -216,9 +226,14 @@ inline int guardian(const std::string&t,bool stale=false){
 }
 inline handle child,ready_event,release_event,streaming_event,disconnected_event;
 inline std::string active_token;
+inline luma::display_owner active_owner;
+inline bool matches_owner(const luma::display_owner&owner){return active_owner==owner;}
+inline void save_owner(json&j,const luma::display_owner&owner){j["sessionID"]=owner.session;j["appUUID"]=owner.app;j["clientID"]=owner.client;j["streamID"]=owner.stream;}
+inline std::string lease_id_for(const std::string&session,const std::string&app,const std::string&client){return !active_token.empty()&&current(active_token)&&active_owner.session_matches(session,app,client)?active_token:std::string{};}
+
 inline bool launch(){
  auto page=open_heartbeat(active_token,true);if(!page)return false;
- std::atomic_store(&heartbeat_state,page);heartbeat();
+ page->owner=active_owner;std::atomic_store(&heartbeat_state,page);heartbeat(active_owner);
  ready_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-ready").c_str()));release_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-release").c_str()));
  streaming_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-streaming").c_str()));
  disconnected_event.reset(CreateEventW(nullptr,FALSE,FALSE,event_name(active_token,L"-disconnected").c_str()));
@@ -231,41 +246,51 @@ inline bool launch(){
  CloseHandle(info.hThread);child.reset(info.hProcess);HANDLE waits[]={ready_event.value,child.value};return WaitForMultipleObjects(2,waits,FALSE,2000)==WAIT_OBJECT_0;
 }
 inline bool owns_current_lease(){return !active_token.empty()&&current(active_token);}
-inline void set_streaming(bool active){
- if(!owns_current_lease())return;
- if(active){heartbeat();if(streaming_event.value)SetEvent(streaming_event.value);}
- else {if(streaming_event.value)ResetEvent(streaming_event.value);if(disconnected_event.value)SetEvent(disconnected_event.value);}
+inline bool set_streaming(bool active,const luma::display_owner&owner){
+ if(!owns_current_lease()||!matches_owner(owner)){log("ignored stale stream transition session="+owner.session+" stream="+owner.stream);return false;}
+ if(active&&release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return false;
+ if(active){heartbeat(owner);if(streaming_event.value)SetEvent(streaming_event.value);log("stream started session="+owner.session+" stream="+owner.stream+" lease="+active_token);}
+ else {if(streaming_event.value)ResetEvent(streaming_event.value);if(disconnected_event.value)SetEvent(disconnected_event.value);log("stream stopped session="+owner.session+" stream="+owner.stream+" lease="+active_token);}
+ return true;
 }
-inline bool begin(){try{
+inline bool begin(const luma::display_owner&owner={}){try{
  if(!active_token.empty()&&current(active_token)){
   if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0){bool failed=recovery_failed();retry_recovery();return start_failure::reject(failed?"displayRestoreFailed":"displayRestorePending");}
-  if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return true;
+  if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT){
+   if(matches_owner(owner))return true;
+   auto old=active_token;lease_gate gate(old);if(!gate.locked||!current(old))return start_failure::reject("displayRestorePending");
+   auto j=read();active_token=new_token();active_owner=owner;j["token"]=active_token;save_owner(j,owner);write(j);
+   log("lease transferred session="+owner.session+" stream="+owner.stream+" lease="+active_token);
+   if(launch())return true;
+   if(release_event.value)SetEvent(release_event.value);retry_recovery();return start_failure::reject("guardianUnavailable");
+  }
   retry_recovery();return start_failure::reject(recovery_failed()?"displayRestoreFailed":"displayRestorePending");
  }
  if(fs::exists(file())){bool failed=recovery_failed();retry_recovery();log("previous recovery must finish before a new display lease");return start_failure::reject(failed?"displayRestoreFailed":"displayRestorePending");}
  auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return start_failure::reject("displayLeaseBusy");}
  if(other_host_busy()){log("another host is busy; display lease refused");return start_failure::reject("anotherHostBusy");}
- active_token=new_token();auto start=creation(GetCurrentProcess());if(!start)return start_failure::reject("guardianUnavailable");
+ active_token=new_token();active_owner=owner;auto start=creation(GetCurrentProcess());if(!start)return start_failure::reject("guardianUnavailable");
  json j={{"version",1},{"token",active_token},{"pid",GetCurrentProcessId()},{"start",start},{"ownerPort",config::sunshine.port},{"bound",false},{"paths",bytes(baseline.paths)},{"modes",bytes(baseline.modes)}};
- write(j);if(launch())return true;
+ save_owner(j,owner);write(j);if(launch())return true;
  // No display changes have happened yet. Failure to arm is fail-closed.
  if(current(active_token))fs::remove(file());log("guardian did not arm; no topology change permitted");active_token.clear();return start_failure::reject("guardianUnavailable");
  }catch(const std::exception&e){log(std::string("lease failed: ")+e.what());return start_failure::reject("displayUnavailable");}}
 inline bool bind_created(const SUDOVDA::VIRTUAL_DISPLAY_ADD_OUT& target,const GUID& guid){try{
  if(!owns_current_lease())return false;
+ lease_gate gate(active_token);if(!gate.locked||!owns_current_lease())return false;
  auto j=read();j["bound"]=true;
  j["ownedLow"]=target.AdapterLuid.LowPart;j["ownedHigh"]=target.AdapterLuid.HighPart;j["ownedTarget"]=target.TargetId;
  j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));
  write(j);return true;
  }catch(...){return false;}}
 inline bool bind(const std::wstring&name,const GUID&guid){try{
- if(active_token.empty()||!current(active_token))return false;auto j=read();auto current_topology=query();auto found=std::find_if(current_topology.paths.begin(),current_topology.paths.end(),[&](const auto&p){return source_name(p)==name;});if(found==current_topology.paths.end()||!virtual_source(*found))return false;
+ if(active_token.empty()||!current(active_token))return false;lease_gate gate(active_token);if(!gate.locked||!owns_current_lease())return false;auto j=read();auto current_topology=query();auto found=std::find_if(current_topology.paths.begin(),current_topology.paths.end(),[&](const auto&p){return source_name(p)==name;});if(found==current_topology.paths.end()||!virtual_source(*found))return false;
  j["bound"]=true;j["ownedLow"]=found->targetInfo.adapterId.LowPart;j["ownedHigh"]=found->targetInfo.adapterId.HighPart;j["ownedTarget"]=found->targetInfo.id;
  j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));write(j);return true;
  }catch(...){return false;}}
-struct release_ticket {handle process;std::string token;};
+struct release_ticket {handle process;std::string token;luma::display_owner owner;};
 inline std::shared_ptr<release_ticket> pending_release(){
- auto result=std::make_shared<release_ticket>();result->token=active_token;
+ auto result=std::make_shared<release_ticket>();result->token=active_token;result->owner=active_owner;
  HANDLE copy=nullptr;
  if(child.value&&DuplicateHandle(GetCurrentProcess(),child.value,GetCurrentProcess(),&copy,SYNCHRONIZE,FALSE,0))result->process.reset(copy);
  return result;
@@ -279,9 +304,11 @@ inline void await_release(const std::shared_ptr<release_ticket>&ticket,DWORD tim
  // child handle. Wait for lease completion too, outside lifecycle locks.
  while(!ticket->token.empty()&&current(ticket->token)&&GetTickCount64()<deadline)Sleep(25);
 }
-inline bool release_pending(){return owns_current_lease()&&release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0;}
-inline bool finish(){
- if(active_token.empty()||!current(active_token)){active_token.clear();return true;}
+inline bool release_pending(){return !active_token.empty()&&((release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)||(!current(active_token)&&child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT));}
+inline bool finish(const luma::display_owner&owner){
+ if(!matches_owner(owner)){log("ignored stale release session="+owner.session+" stream="+owner.stream);return false;}
+ if(active_token.empty())return true;
+ if(!current(active_token)){if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return false;active_token.clear();return true;}
  if(!release_event.value)return false;
  SetEvent(release_event.value);
  // Never block a lifecycle lock. API/preparation callers can wait outside it.
@@ -296,26 +323,26 @@ inline int controlled_test(bool freeze=false){
  if(!tests_allowed())return 2;
  if(!begin())return 2;
  handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));
- if(driver.value==INVALID_HANDLE_VALUE||!SUDOVDA::CheckProtocolCompatible(driver.value)){(void)finish();return 2;}
- GUID guid;if(BCryptGenRandom(nullptr,(PUCHAR)&guid,sizeof(guid),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0){(void)finish();return 2;}
+ if(driver.value==INVALID_HANDLE_VALUE||!SUDOVDA::CheckProtocolCompatible(driver.value)){(void)finish(active_owner);return 2;}
+ GUID guid;if(BCryptGenRandom(nullptr,(PUCHAR)&guid,sizeof(guid),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0){(void)finish(active_owner);return 2;}
  SUDOVDA::VIRTUAL_DISPLAY_ADD_OUT added{};
- if(!SUDOVDA::AddVirtualDisplay(driver.value,1920,1200,60000,guid,"Luma guard test",active_token.c_str(),added)){(void)finish();return 2;}
+ if(!SUDOVDA::AddVirtualDisplay(driver.value,1920,1200,60000,guid,"Luma guard test",active_token.c_str(),added)){(void)finish(active_owner);return 2;}
  wchar_t name[CCHDEVICENAME]{};bool found=false;
  for(int i=0;i<80;i++){if(SUDOVDA::GetAddedDisplayName(added,name)){found=true;break;}Sleep(25);}
- if(!found||!bind(name,guid)){SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
+ if(!found||!bind(name,guid)){SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish(active_owner);return 2;}
  auto t=query();auto j=read();auto path=std::find_if(t.paths.begin(),t.paths.end(),[&](const auto&p){return owned(p,j);});
- if(path==t.paths.end()||path->sourceInfo.modeInfoIdx>=t.modes.size()||path->targetInfo.modeInfoIdx>=t.modes.size()){SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
+ if(path==t.paths.end()||path->sourceInfo.modeInfoIdx>=t.modes.size()||path->targetInfo.modeInfoIdx>=t.modes.size()){SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish(active_owner);return 2;}
  DISPLAYCONFIG_PATH_INFO isolated=*path;std::vector<DISPLAYCONFIG_MODE_INFO> modes{t.modes[path->sourceInfo.modeInfoIdx],t.modes[path->targetInfo.modeInfoIdx]};
  isolated.sourceInfo.modeInfoIdx=0;isolated.targetInfo.modeInfoIdx=1;modes[0].sourceMode.position={0,0};
  auto flags=SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES;
  auto code=SetDisplayConfig(1,&isolated,(UINT32)modes.size(),modes.data(),flags|SDC_VALIDATE);
  if(!code)code=SetDisplayConfig(1,&isolated,(UINT32)modes.size(),modes.data(),flags|SDC_APPLY);
- if(code){log("controlled topology test refused code "+std::to_string(code));SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
+ if(code){log("controlled topology test refused code "+std::to_string(code));SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish(active_owner);return 2;}
  log("controlled virtual-only topology active; no encoder or game was started "+active_token);
  if(freeze){
-  set_streaming(true);log("controlled heartbeat active; suspend this owner without terminating it "+active_token);
-  for(int i=0;i<240&&current(active_token);i++){heartbeat();Sleep(500);}
-  (void)finish();return 0;
+  set_streaming(true,active_owner);log("controlled heartbeat active; suspend this owner without terminating it "+active_token);
+  for(int i=0;i<240&&current(active_token);i++){heartbeat(active_owner);Sleep(500);}
+  (void)finish(active_owner);return 0;
  }
  Sleep(1000);TerminateProcess(GetCurrentProcess(),74);return 74;
 }

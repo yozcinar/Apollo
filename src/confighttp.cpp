@@ -642,18 +642,18 @@ namespace confighttp {
 
   void getLumaSession(resp_https_t response, req_https_t request) {
     if(!authenticate(response,request)) return;
-    luma::session_snapshot state;
-    { std::lock_guard lock(proc::managed_session.mutex); if(!proc::managed_session.preparing_display)(void)proc::proc.running(); state=proc::managed_session.snapshot(); }
+    luma::session_snapshot state;std::string display_lease;
+    { std::lock_guard lock(proc::managed_session.mutex); if(!proc::managed_session.preparing_display)(void)proc::proc.running(); state=proc::managed_session.snapshot();display_lease=luma::display_guard::lease_id_for(state.session,state.app,state.owner); }
     auto peers=rtsp_stream::get_all_session_uuids();
     auto failure=luma::start_failure::snapshot();
-    send_response(response, {{"failureID",failure.id},{"failureCode",failure.code},{"failureOwner",failure.owner},{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
+    send_response(response, {{"displayLeaseID",display_lease},{"failureID",failure.id},{"failureCode",failure.code},{"failureOwner",failure.owner},{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
       {"appName",state.name},{"ownerClientID",state.owner},{"connectedClients",peers}});
   }
   void releaseLumaDisplay(resp_https_t response, req_https_t request) {
     if(!validateContentType(response,request,"application/json")||!authenticate(response,request)) return;
     try {
       auto data=nlohmann::json::parse(request->content.string());
-      if(data.size()!=3) throw std::runtime_error("Invalid scope");
+      if(data.size()!=4||!data.contains("displayLeaseID")) throw std::runtime_error("Invalid scope");
       const auto peers=rtsp_stream::get_all_session_uuids();
       std::unique_lock lock(proc::managed_session.mutex);
       auto state=proc::managed_session.snapshot();
@@ -661,22 +661,29 @@ namespace confighttp {
          state.owner.empty() || state.owner!=data.at("ownerClientID").get<std::string>()) {
         send_response(response,{{"status",true},{"outcome","changed"}});return;
       }
-      proc::managed_session.release_display=true;
+      auto expected=luma::display_guard::active_owner;
+      const auto lease=data.at("displayLeaseID").get<std::string>();
+      if(!luma::display_guard::token_valid(lease)||lease!=luma::display_guard::active_token||!expected.session_matches(state.session,state.app,state.owner)){
+        luma::display_guard::log("ignored stale API display release");send_response(response,{{"status",true},{"outcome","changed"}});return;
+      }
+      // Never queue an unowned boolean for a future stream to consume. The
+      // companion retries this exact lease briefly while RTSP disconnect drains.
+      if(!peers.empty()){send_response(response,{{"status",true},{"outcome","streaming"}});return;}
       if(peers.empty()) {
-        if (!proc::proc.release_display()) {
+        if (!proc::proc.release_display(expected)) {
           auto ticket=luma::display_guard::pending_release();
           lock.unlock();luma::display_guard::await_release(ticket,6000);lock.lock();
           auto current=proc::managed_session.snapshot();
           if(current.session!=state.session||current.app!=state.app||current.owner!=state.owner||
              proc::managed_session.preparing_display||proc::managed_session.closing||
-             !ticket||ticket->token!=luma::display_guard::active_token||!rtsp_stream::get_all_session_uuids().empty()){
+             !ticket||ticket->token!=luma::display_guard::active_token||ticket->owner!=luma::display_guard::active_owner||!rtsp_stream::get_all_session_uuids().empty()){
             send_response(response,{{"status",true},{"outcome","changed"}});return;
           }
-          if(!proc::proc.release_display()){
+          if(!proc::proc.release_display(expected)){
             send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
           }
         }
-        proc::proc.finish_empty_desktop();
+        proc::proc.finish_empty_desktop(expected);
       }
       send_response(response,{{"status",true},{"outcome","released"}});
     }catch(const std::exception &) {send_response(response,{{"status",false}});}
@@ -703,7 +710,9 @@ namespace confighttp {
           if (!force && !proc::proc.close_gracefully()) { outcome="needsForce"; break; }
           rtsp_stream::terminate_sessions();
           proc::proc.terminate();
+#if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
           display_device::revert_configuration();
+#endif
           outcome="ended";break;
         }
       }

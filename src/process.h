@@ -140,11 +140,11 @@ namespace proc {
     boost::process::v1::environment get_env();
     bool prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock = nullptr);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    bool release_managed_display();
+    bool release_managed_display(const luma::display_owner& owner);
 #endif
-    bool release_display();
+    bool release_display(const luma::display_owner& owner = {});
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    bool finish_empty_desktop();
+    bool finish_empty_desktop(const luma::display_owner& owner);
 #endif
     void resume();
     void pause();

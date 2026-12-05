@@ -3,6 +3,7 @@
  * @brief Declarations for RTSP streaming.
  */
 #pragma once
+#include "luma_display_owner.h"
 
 // standard includes
 #include <atomic>
@@ -27,6 +28,7 @@ namespace rtsp_stream {
 
   struct launch_session_t {
     uint32_t id;
+    luma::display_owner display_owner;
 
     crypto::aes_t gcm_key;
     crypto::aes_t iv;

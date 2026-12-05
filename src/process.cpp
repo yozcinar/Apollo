@@ -228,7 +228,9 @@ namespace proc {
       // Restore to user defined output name
       config::video.output_name = this->initial_display;
       terminate();
+#if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
       display_device::revert_configuration();
+#endif
     });
 
     if (!app.gamepad.empty()) {
@@ -631,7 +633,7 @@ namespace proc {
       if(release_display())return true;
       bool recovery_failed=luma::display_guard::recovery_failed();
       luma::display_guard::retry_recovery();
-      auto expected=managed_session.snapshot();bool expected_release=managed_session.release_display;auto ticket=luma::display_guard::pending_release();
+      auto expected=managed_session.snapshot();auto ticket=luma::display_guard::pending_release();
       managed_session.preparing_display=true;
       lifecycle_lock.unlock();if(outer_lock)outer_lock->unlock();
       luma::display_guard::await_release(ticket,6000);
@@ -639,7 +641,7 @@ namespace proc {
       managed_session.preparing_display=false;
       auto now=managed_session.snapshot();
       if(ticket&&!ticket->token.empty()&&!luma::display_guard::active_token.empty()&&ticket->token!=luma::display_guard::active_token)return luma::start_failure::reject("displayLeaseBusy");
-      if(now.session!=expected.session||now.app!=expected.app||now.owner!=expected.owner||managed_session.release_display!=expected_release)return luma::start_failure::reject("displayLeaseBusy");
+      if(now.session!=expected.session||now.app!=expected.app||now.owner!=expected.owner)return luma::start_failure::reject("displayLeaseBusy");
       if(!release_display())return luma::start_failure::reject(recovery_failed||luma::display_guard::recovery_failed()?"displayRestoreFailed":"displayRestorePending");
       return true;
     };
@@ -648,6 +650,8 @@ namespace proc {
     #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     luma::start_failure::begin(launch_session->unique_id);
     #endif
+    auto owner_state=managed_session.snapshot();
+    launch_session->display_owner={owner_state.session,owner_state.app,owner_state.owner,std::to_string(launch_session->id)};
     // Preparation is not an established stream. Failed retries cannot cancel recovery.
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if(this->virtual_display && !luma::display_guard::owns_current_lease()) {
@@ -657,7 +661,7 @@ namespace proc {
     }
 #endif
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    if (!luma::display_guard::begin()) {
+    if (!luma::display_guard::begin(launch_session->display_owner)) {
       BOOST_LOG(error) << "Luma display guardian could not arm. Display preparation stopped before changing topology.";
       return false;
     }
@@ -688,7 +692,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       // not a general resolution-update API. Finish the old lease, then create
       // a fresh owned display for the new negotiated mode. Never touch the game.
 #ifdef LUMA_MANAGED_UI
-      if(!complete_release()||!luma::display_guard::begin())return false;
+      if(!complete_release()||!luma::display_guard::begin(launch_session->display_owner))return false;
 #else
       if(VDISPLAY::changeDisplaySettings(platf::from_utf8(this->display_name).c_str(),render_width,render_height,fps)!=ERROR_SUCCESS)return false;
       launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
@@ -765,7 +769,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 #ifdef LUMA_MANAGED_UI
         if (!vdisplayName.empty() && !luma::display_guard::bind(vdisplayName, launch_session->display_guid)) {
           (void)VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
-          (void)luma::display_guard::finish();
+          (void)luma::display_guard::finish(launch_session->display_owner);
           BOOST_LOG(error) << "Luma virtual display ownership could not be recorded; topology was not changed.";
           return false;
         }
@@ -838,11 +842,11 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-  bool proc_t::release_managed_display() {
+  bool proc_t::release_managed_display(const luma::display_owner& owner) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
     // Signal independent restoration even if the in-process driver cleanup
     // would fail. The guardian owns exact restoration and its virtual GUID.
-    if(!luma::display_guard::finish()) {
+    if(!luma::display_guard::finish(owner)) {
       BOOST_LOG(error)<<"Luma display restoration is pending in the independent guardian.";return false;
     }
     this->virtual_display=false;
@@ -853,9 +857,9 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 #endif
 
-  bool proc_t::release_display() {
+  bool proc_t::release_display(const luma::display_owner& owner) {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    return release_managed_display();
+    return release_managed_display(owner.empty()?luma::display_guard::active_owner:owner);
 #else
     std::lock_guard lifecycle_lock(managed_session.mutex);
 #ifdef _WIN32
@@ -870,8 +874,12 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-  bool proc_t::finish_empty_desktop() {
+  bool proc_t::finish_empty_desktop(const luma::display_owner& owner) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+    auto state=managed_session.snapshot();
+    if(!owner.session_matches(state.session,state.app,state.owner)||!_launch_session||_launch_session->display_owner!=owner){
+      luma::display_guard::log("ignored stale empty Desktop finish session="+owner.session+" stream="+owner.stream);return false;
+    }
     // Only an empty desktop placeholder can end here. Never close a game,
     // launcher, detached command, or process group through display release.
     if (!luma::guard_policy::empty_desktop(_app.name, placebo,
@@ -883,7 +891,6 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 #endif
   void proc_t::resume() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    managed_session.release_display=false;
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 
     if (!_app.state_cmds.empty()) {
@@ -1001,6 +1008,9 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 
   void proc_t::terminate(bool immediate, bool needs_refresh) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    const auto ending_owner=_launch_session?_launch_session->display_owner:luma::display_owner{};
+#endif
     managed_session.cleared();
     std::error_code ec;
     placebo = false;
@@ -1054,6 +1064,11 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       }
     }
 
+#ifdef LUMA_MANAGED_UI
+    bool used_virtual_display=virtual_display;
+    (void)luma::display_guard::finish(ending_owner);
+    if(proc::proc.get_last_run_app_name().length()>0&&has_run){display_device::reset_persistence();
+#else
     bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
     if (used_virtual_display) {
       if (VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
@@ -1073,6 +1088,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       } else {
         display_device::revert_configuration();
       }
+#endif
 #else
     if (proc::proc.get_last_run_app_name().length() > 0 && has_run) {
       display_device::revert_configuration();
@@ -1099,7 +1115,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     initial_display.clear();
     mode_changed_display.clear();
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    (void)luma::display_guard::finish();
+    (void)luma::display_guard::finish(ending_owner);
 #endif
     _launch_session.reset();
     virtual_display = false;

@@ -1614,6 +1614,10 @@ namespace nvhttp {
       return;
     }
 
+#ifdef LUMA_MANAGED_UI
+    tree.put("root.cancel",0);tree.put("root.<xmlattr>.status_code",409);
+    tree.put("root.<xmlattr>.status_message","Use the session-scoped close action.");return;
+#endif
     tree.put("root.cancel", 1);
     tree.put("root.<xmlattr>.status_code", 200);
 

@@ -349,6 +349,7 @@ namespace stream {
   };
 
   struct session_t {
+    luma::display_owner display_owner;
     config_t config;
 
     safe::mail_t mail;
@@ -1350,9 +1351,6 @@ namespace stream {
     auto ratecontrol_next_frame_start = std::chrono::steady_clock::now();
 
     while (auto packet = packets->pop()) {
-#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-      luma::display_guard::heartbeat();
-#endif
       if (shutdown_event->peek()) {
         break;
       }
@@ -1360,6 +1358,9 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto session = (session_t *) packet->channel_data;
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      luma::display_guard::heartbeat(session->display_owner);
+#endif
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
@@ -2072,18 +2073,20 @@ namespace stream {
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+        {
+          std::lock_guard lock(proc::managed_session.mutex);
+          // Only this stream's lease may enter disconnect grace. An old join
+          // cannot reset the event or finish a successor Desktop placeholder.
+          if(running_sessions==0){
+            luma::display_guard::set_streaming(false,session.display_owner);
+            platf::streaming_will_stop();
+          }
+        }
+#else
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
-#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-          // The separate Host guardian owns the monotonic recovery deadline.
-          // HTTP preparation/rejected retries never reset or cancel it.
-          std::lock_guard lock(proc::managed_session.mutex);
-          luma::display_guard::set_streaming(false);
-          if(proc::managed_session.release_display && proc::proc.release_display())proc::proc.finish_empty_desktop();
-          revert_display_config=false;
-#else
           proc::proc.pause();
-#endif
         } else {
           // We have no app running and also no clients anymore.
           revert_display_config = true;
@@ -2094,12 +2097,16 @@ namespace stream {
         }
 
         platf::streaming_will_stop();
+#endif
       }
 
       BOOST_LOG(debug) << "Session ended"sv;
     }
 
     int start(session_t &session, const std::string &addr_string) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      std::lock_guard lifecycle_lock(proc::managed_session.mutex);
+#endif
       session.input = input::alloc(session.mail);
 
       session.broadcast_ref = broadcast.ref();
@@ -2125,16 +2132,22 @@ namespace stream {
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      {
+        std::lock_guard lock(proc::managed_session.mutex);
+        if(!session.display_owner.empty()&&!luma::display_guard::set_streaming(true,session.display_owner)){
+          return -1;
+        }
+      }
+#endif
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
+
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
-#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-        luma::display_guard::set_streaming(true);
-#endif
         platf::streaming_will_start();
         proc::proc.resume();
       }
@@ -2168,6 +2181,7 @@ namespace stream {
 
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
+      session->display_owner = launch_session.display_owner;
       session->device_name = launch_session.device_name;
       session->device_uuid = launch_session.unique_id;
       session->permission = launch_session.perm;

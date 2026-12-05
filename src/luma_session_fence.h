@@ -1,5 +1,6 @@
 #pragma once
 #include <mutex>
+#include "luma_display_owner.h"
 #include <string>
 namespace luma {
 struct session_snapshot { std::string session, app, app_id, name, owner; };
@@ -9,10 +10,9 @@ class session_fence {
   std::recursive_mutex mutex;
   bool closing = false;
   bool preparing_display = false;
-  bool release_display = false;
   session_snapshot current;
-  void opened(session_snapshot value) { std::lock_guard lock(mutex); release_display=false; current = std::move(value); }
-  void cleared() { std::lock_guard lock(mutex); release_display=false; current = {}; }
+  void opened(session_snapshot value) { std::lock_guard lock(mutex); current = std::move(value); }
+  void cleared() { std::lock_guard lock(mutex); current = {}; }
   session_snapshot snapshot() { std::lock_guard lock(mutex); return current; }
   end_result begin_end(const std::string &session, const std::string &app, const std::string &owner) {
     std::lock_guard lock(mutex);
