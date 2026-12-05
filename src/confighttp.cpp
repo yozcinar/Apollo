@@ -1275,6 +1275,29 @@ namespace confighttp {
    *
    * @api_examples{/api/pin| POST| {"pin":"1234","name":"My PC"}}
    */
+#ifdef LUMA_MANAGED_UI
+  void managedPairingStatus(resp_https_t response, req_https_t request) {
+    if (!request->remote_endpoint().address().is_loopback() || !authenticate(response, request)) {
+      send_unauthorized(response, request); return;
+    }
+    send_response(response,nvhttp::managed_pairing_status());
+  }
+  void managedPairingAction(resp_https_t response, req_https_t request, bool cancel) {
+    if (!request->remote_endpoint().address().is_loopback()) { send_unauthorized(response,request); return; }
+    if (!validateContentType(response,request,"application/json") || !authenticate(response,request)) return;
+    try {
+      const auto input = nlohmann::json::parse(request->content.string());
+      const auto request_id = input.value("request_id","");
+      bool approved = false;
+      if (!request_id.empty() && request_id.size() <= 64) {
+        approved = cancel ? nvhttp::cancel_managed_pairing(request_id) :
+          nvhttp::approve_managed_pairing(request_id,input.value("pin",""),input.value("name","Luma Mac"));
+      }
+      send_response(response,nlohmann::json{{"status",approved},{"error",approved ? "" : "Request expired or unavailable"}});
+    } catch (const std::exception &) { bad_request(response,request,"Invalid pairing request"); }
+  }
+#endif
+
   void savePin(resp_https_t response, req_https_t request) {
     if (!validateContentType(response, request, "application/json") || !authenticate(response, request)) {
       return;
@@ -1531,6 +1554,11 @@ namespace confighttp {
     server.resource["^/troubleshooting/?$"]["GET"] = getTroubleshootingPage;
     server.resource["^/api/login"]["POST"] = login;
     server.resource["^/api/pin$"]["POST"] = savePin;
+#ifdef LUMA_MANAGED_UI
+    server.resource["^/api/luma/pairing$"]["GET"] = managedPairingStatus;
+    server.resource["^/api/luma/pairing/approve$"]["POST"] = [](resp_https_t response, req_https_t request) { managedPairingAction(response,request,false); };
+    server.resource["^/api/luma/pairing/cancel$"]["POST"] = [](resp_https_t response, req_https_t request) { managedPairingAction(response,request,true); };
+#endif
     server.resource["^/api/otp$"]["POST"] = getOTP;
     server.resource["^/api/apps$"]["GET"] = getApps;
     server.resource["^/api/apps$"]["POST"] = saveApp;

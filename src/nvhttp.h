@@ -100,7 +100,17 @@ namespace nvhttp {
     CLIENTPAIRINGSECRET  ///< Sunshine is in the client pairing secret phase
   };
 
+#ifdef LUMA_MANAGED_UI
+  nlohmann::json managed_pairing_status();
+  bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name);
+  bool cancel_managed_pairing(const std::string &request_id);
+#endif
+
   struct pair_session_t {
+#ifdef LUMA_MANAGED_UI
+    std::string managed_request_id;
+    std::chrono::steady_clock::time_point managed_created = std::chrono::steady_clock::now();
+#endif
     struct {
       std::string uniqueID = {};
       std::string cert = {};

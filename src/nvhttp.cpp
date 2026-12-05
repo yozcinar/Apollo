@@ -7,6 +7,7 @@
 
 // standard includes
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <string>
@@ -147,6 +148,9 @@ namespace nvhttp {
 
   // uniqueID, session
   std::unordered_map<std::string, pair_session_t> map_id_sess;
+#ifdef LUMA_MANAGED_UI
+  std::recursive_mutex managed_pairing_mutex;
+#endif
   client_t client_root;
   std::atomic<uint32_t> session_id_counter;
 
@@ -329,6 +333,11 @@ namespace nvhttp {
             named_cert_p->perm = PERM::_all;
             named_cert_p->enable_legacy_ordering = true;
             named_cert_p->allow_client_commands = true;
+#ifdef LUMA_MANAGED_UI
+      // Luma clients get gaming controls immediately, never a transient admin grant.
+      named_cert_p->perm = static_cast<PERM>((7u << 24) | (31u << 8));
+      named_cert_p->allow_client_commands = false;
+#endif
             named_cert_p->always_use_virtual_display = false;
             client.named_devices.emplace_back(named_cert_p);
           }
@@ -699,8 +708,36 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
+#ifdef LUMA_MANAGED_UI
+  static bool managed_waiting(const pair_session_t &session) {
+    const auto &response = session.async_insert_pin.response;
+    return session.last_phase == PAIR_PHASE::NONE &&
+      ((response.has_left() && response.left()) || (response.has_right() && response.right()));
+  }
+  static void managed_reject(pair_session_t &session) {
+    const std::string xml = "<root status_code=\"408\" status_message=\"Pairing request ended\"><paired>0</paired></root>";
+    auto &response = session.async_insert_pin.response;
+    try {
+      if (response.has_left() && response.left()) response.left()->write(xml);
+      else if (response.has_right() && response.right()) response.right()->write(xml);
+    } catch (...) { /* A cancelled Mac may already have closed its socket. */ }
+  }
+  static void expire_managed_pairing() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = map_id_sess.begin(); it != map_id_sess.end();) {
+      if (now - it->second.managed_created >= std::chrono::seconds(120)) {
+        managed_reject(it->second);
+        it = map_id_sess.erase(it);
+      } else ++it;
+    }
+  }
+#endif
+
   template <class T>
   void pair(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
+#endif
     print_req<T>(request);
 
     pt::ptree tree;
@@ -733,7 +770,25 @@ namespace nvhttp {
     args_t::const_iterator it;
     if (it = args.find("phrase"); it != std::end(args)) {
       if (it->second == "getservercert"sv) {
+#ifdef LUMA_MANAGED_UI
+        expire_managed_pairing();
+        // One explicit approval at a time. Never approve an arbitrary first map entry.
+        for (const auto &[id, pending] : map_id_sess) {
+          if (id != uniqID && managed_waiting(pending)) {
+            tree.put("root.<xmlattr>.status_code", 503);
+            tree.put("root.<xmlattr>.status_message", "Another Mac is waiting for approval");
+            return;
+          }
+        }
+        if (auto old = map_id_sess.find(uniqID); old != map_id_sess.end()) {
+          managed_reject(old->second);
+          map_id_sess.erase(old);
+        }
+#endif
         pair_session_t sess;
+#ifdef LUMA_MANAGED_UI
+        sess.managed_request_id = uuid_util::uuid_t::generate().string();
+#endif
 
         auto deviceName { get_arg(args, "devicename") };
 
@@ -827,11 +882,8 @@ namespace nvhttp {
     }
   }
 
-  bool pin(std::string pin, std::string name) {
+  static bool complete_pin(pair_session_t &sess, std::string pin, std::string name) {
     pt::ptree tree;
-    if (map_id_sess.empty()) {
-      return false;
-    }
 
     // ensure pin is 4 digits
     if (pin.size() != 4) {
@@ -852,7 +904,6 @@ namespace nvhttp {
       return false;
     }
 
-    auto &sess = std::begin(map_id_sess)->second;
     getservercert(sess, tree, pin);
 
     if (!name.empty()) {
@@ -877,6 +928,54 @@ namespace nvhttp {
     // response to the current request
     return true;
   }
+
+  bool pin(std::string pin, std::string name) {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
+    expire_managed_pairing();
+#endif
+    if (map_id_sess.empty()) return false;
+    return complete_pin(std::begin(map_id_sess)->second, std::move(pin), std::move(name));
+  }
+#ifdef LUMA_MANAGED_UI
+  nlohmann::json managed_pairing_status() {
+    std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
+    expire_managed_pairing();
+    nlohmann::json result = {{"status",true},{"pending",false}};
+    for (const auto &[id, session] : map_id_sess) {
+      if (!managed_waiting(session)) continue;
+      const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - session.managed_created).count();
+      result["pending"] = true;
+      result["request_id"] = session.managed_request_id;
+      // Reported name is a display hint, not identity/authentication evidence.
+      result["device_name"] = session.client.name.substr(0,80);
+      result["expires_in"] = std::max<int64_t>(0,120-elapsed);
+      break;
+    }
+    return result;
+  }
+  bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name) {
+    std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
+    expire_managed_pairing();
+    if (pin.size() != 4 || !std::all_of(pin.begin(),pin.end(),[](unsigned char c) { return c >= '0' && c <= '9'; })) return false;
+    for (auto &[id, session] : map_id_sess) {
+      if (session.managed_request_id == request_id && managed_waiting(session))
+        return complete_pin(session,std::move(pin),std::move(name));
+    }
+    return false;
+  }
+  bool cancel_managed_pairing(const std::string &request_id) {
+    std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
+    for (auto it = map_id_sess.begin(); it != map_id_sess.end(); ++it) {
+      if (it->second.managed_request_id == request_id && managed_waiting(it->second)) {
+        managed_reject(it->second);
+        map_id_sess.erase(it);
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
 
   template<class T>
   void serverinfo(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
@@ -1744,7 +1843,11 @@ namespace nvhttp {
     // Wait for any event
     shutdown_event->view();
 
+#ifdef LUMA_MANAGED_UI
+    { std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex); map_id_sess.clear(); }
+#else
     map_id_sess.clear();
+#endif
 
     https_server.stop();
     http_server.stop();
