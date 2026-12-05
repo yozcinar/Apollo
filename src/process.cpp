@@ -31,6 +31,7 @@
 #include "logging.h"
 #include "platform/common.h"
 #include "process.h"
+#include "luma_display_modes.h"
 #include "httpcommon.h"
 #include "system_tray.h"
 #include "utility.h"
@@ -817,11 +818,16 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           target_fps *= 2;
         }
 
+#ifdef LUMA_MANAGED_UI
+        const auto preferred=luma::display_modes::base(render_width,render_height);
+#else
+        const std::pair<int,int> preferred{render_width,render_height};
+#endif
         std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
           device_uuid_str.c_str(),
           device_name.c_str(),
-          render_width,
-          render_height,
+          preferred.first,
+          preferred.second,
           target_fps,
           launch_session->display_guid
         );
@@ -845,7 +851,16 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
           // Don't change display settings when no params are given
           if (launch_session->width && launch_session->height && launch_session->fps) {
             // Apply display settings
+#ifdef LUMA_MANAGED_UI
+            luma::display_modes::record(vdisplayName,preferred.first,preferred.second,(target_fps+500)/1000);
+            auto advertised=luma::display_modes::enumerate(vdisplayName);
+            if(!luma::display_modes::contains(advertised,render_width,render_height,(target_fps+500)/1000) ||
+               VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), render_width, render_height, target_fps)!=ERROR_SUCCESS){
+              luma::start_failure::reject("displayModeUnavailable");return false;
+            }
+#else
             VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), render_width, render_height, target_fps);
+#endif
           }
 
           // Check the ISOLATED DISPLAY configuration setting and rearrange the displays

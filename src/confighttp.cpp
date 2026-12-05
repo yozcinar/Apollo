@@ -37,6 +37,7 @@
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
+#include "luma_display_modes.h"
 #include "luma_start_failure.h"
 #include "luma_display_guard.h"
 #include "utility.h"
@@ -603,6 +604,13 @@ namespace confighttp {
       {"keepPhysicalDisplays",config::video.dd.configuration_option==config::video_t::dd_t::config_option_e::ensure_primary},
       {"driverReady",ready},{"supported",lumaDisplaySettingsSupported()},
       {"busy",!rtsp_stream::get_all_session_uuids().empty() || proc::proc.virtual_display || proc::managed_session.closing || proc::managed_session.preparing_display}};
+  }
+  void getLumaDisplayModes(resp_https_t response,req_https_t request) {
+    if(!authenticate(response,request))return;
+    try {std::lock_guard lock(proc::managed_session.mutex);
+      const auto name=proc::proc.virtual_display&&luma::display_guard::owns_current_lease()?std::wstring(proc::proc.display_name.begin(),proc::proc.display_name.end()):std::wstring();
+      send_response(response,luma::display_modes::snapshot(name));
+    }catch(...){send_response(response,{{"choices",nlohmann::json::array()},{"current",nlohmann::json::array()}});}
   }
   void getLumaDisplaySettings(resp_https_t response,req_https_t request) {
     if(!authenticate(response,request))return;
@@ -1723,6 +1731,7 @@ namespace confighttp {
 #endif
     server.resource["^/api/otp$"]["POST"] = getOTP;
 #ifdef LUMA_MANAGED_UI
+    server.resource["^/api/luma/display-modes$"]["GET"] = getLumaDisplayModes;
     server.resource["^/api/luma/display-settings$"]["GET"] = getLumaDisplaySettings;
     server.resource["^/api/luma/display-settings$"]["POST"] = setLumaDisplaySettings;
     server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
