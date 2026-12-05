@@ -687,10 +687,43 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
         config::video.output_name=display_device::map_display_name(this->display_name);
         _launch_session=launch_session;prepared=true;return true;
       }
+#ifdef LUMA_MANAGED_UI
+      // Measured on the actual SudoVDA driver: advertised modes can change in
+      // place, while new custom dimensions may be rejected. Never assume that
+      // an API success or the integer GDI rate proves the requested CCD mode.
+      bool advertised=false;DEVMODEW listed{};listed.dmSize=sizeof(listed);
+      auto own_name=platf::from_utf8(this->display_name);
+      for(DWORD i=0;i<512&&EnumDisplaySettingsW(own_name.c_str(),i,&listed);i++){
+        if(listed.dmPelsWidth==render_width&&listed.dmPelsHeight==render_height&&listed.dmDisplayFrequency==(DWORD)((fps+500)/1000)){advertised=true;break;}
+      }
+      if(advertised){
+        luma::display_guard::lease_gate gate(luma::display_guard::active_token);
+        if(gate.locked&&luma::display_guard::owns_current_lease()&&luma::display_guard::matches_owner(launch_session->display_owner)){
+          auto code=VDISPLAY::changeDisplaySettings(own_name.c_str(),render_width,render_height,fps);
+          bool exact=false;
+          if(!code){auto lease=luma::display_guard::read();auto topology=luma::display_guard::query();
+            for(const auto&path:topology.paths){
+              if(!luma::display_guard::owned(path,lease)||path.sourceInfo.modeInfoIdx>=topology.modes.size())continue;
+              const auto&mode=topology.modes[path.sourceInfo.modeInfoIdx].sourceMode;
+              exact=mode.width==render_width&&mode.height==render_height&&path.targetInfo.refreshRate.Denominator&&
+                (unsigned long long)path.targetInfo.refreshRate.Numerator*1000==(unsigned long long)fps*path.targetInfo.refreshRate.Denominator;
+            }
+          }
+          if(exact){
+            launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
+            config::video.output_name=display_device::map_display_name(this->display_name);
+            display_device::reset_persistence();_launch_session=launch_session;prepared=true;
+            luma::display_guard::log("in-place mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(fps)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
+            return true;
+          }
+          luma::display_guard::log("in-place mode not verified; owned recreation required code="+std::to_string(code));
+        }
+      }
+#endif
       BOOST_LOG(info)<<"Luma recreating owned virtual display for changed stream mode "<<render_width<<"x"<<render_height<<"@"<<fps;
-      // SudoVDA advertises the mode passed at creation; changing its GDI mode is
-      // not a general resolution-update API. Finish the old lease, then create
-      // a fresh owned display for the new negotiated mode. Never touch the game.
+      // The driver's current IOCTL cannot advertise a profile mode array.
+      // Unsupported/unverified custom modes retain owned recreation; the game
+      // remains open and no seamless-image claim is made.
 #ifdef LUMA_MANAGED_UI
       if(!complete_release()||!luma::display_guard::begin(launch_session->display_owner))return false;
 #else
