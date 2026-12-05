@@ -414,6 +414,12 @@ int main(int argc, char *argv[]) {
     return lifetime::desired_exit_code;
   }
 
+#ifdef LUMA_MANAGED_UI
+  // Freeze recovery before HTTP/config/RTSP admission or their workers can
+  // create a reservation. In particular RTSP must not race no-work attestation.
+  nvhttp::initialize_start_journal();
+#endif
+
   std::thread httpThread {nvhttp::start};
   std::thread configThread {confighttp::start};
   std::thread rtspThread {rtsp_stream::start};

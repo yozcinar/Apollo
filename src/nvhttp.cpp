@@ -1144,10 +1144,33 @@ namespace nvhttp {
     return scoped_start_journal.load();
   }
   void initialize_start_journal() {
+    // main invokes this before constructing/listening on native protocol servers and
+    // before starting cleanup/expiry workers. Never replace a published owner.
+    if(managed_start_journal()){BOOST_LOG(error)<<"Luma start journal already initialized.";return;}
     auto file=std::make_shared<luma::start_intent::journal_file>(fs::path(config::nvhttp.file_state).parent_path());
     auto journal=std::make_shared<luma::start_intent::journal>(uuid_util::uuid_t::generate().string(),[file](const std::string& bytes){return file->write(bytes);});
     std::string bytes;
-    if(!file->read(bytes)||!journal->load(bytes))BOOST_LOG(error)<<"Luma start journal unavailable; participating starts fail closed.";
+    const bool exclusive_read=file->read(bytes); // read succeeds only while the file adapter owns its exclusive lock.
+    bool quiescent=false;
+    {
+      std::lock_guard lock(proc::managed_session.mutex);
+      const auto current=proc::managed_session.snapshot();
+      std::error_code error;
+      const auto lease=fs::symlink_status(luma::display_guard::file(),error);
+      const bool lease_absent=lease.type()==fs::file_type::not_found &&
+        (!error||error==std::errc::no_such_file_or_directory);
+      quiescent=current.session.empty()&&current.app.empty()&&current.app_id.empty()&&current.owner.empty()&&
+        !proc::managed_session.closing&&!proc::managed_session.preparing_display&&!proc::managed_session.close_recovery_pending&&
+        proc::managed_session.start_operation.empty()&&proc::managed_session.close_operation.empty()&&
+        proc::managed_session.closing_session.empty()&&proc::managed_session.closing_owner.empty()&&
+        proc::managed_session.recovery_session.empty()&&proc::managed_session.recovery_owner.empty()&&
+        proc::managed_session.start_effects.quiescent()&&!rtsp_stream::active_or_draining()&&
+        luma::display_guard::active_token.empty()&&luma::display_guard::active_owner.empty()&&lease_absent;
+    }
+    // No lifecycle lock survives durable I/O. Admission is still unpublished,
+    // so no claim/reservation can race this one startup-only normalization.
+    const luma::start_intent::journal::startup_recovery proof{exclusive_read,!managed_start_journal(),quiescent};
+    if(!exclusive_read||!journal->load(bytes,proof))BOOST_LOG(error)<<"Luma start journal unavailable; participating starts fail closed.";
     scoped_start_journal.store(std::move(journal));
   }
   std::optional<std::string> managed_start_owner(const std::string& fingerprint,bool launch_permission) {
@@ -2163,7 +2186,7 @@ namespace nvhttp {
     setup(pkey, cert);
 
 #ifdef LUMA_MANAGED_UI
-    initialize_start_journal();
+    // Journal startup/recovery completed on main before any native listener.
     start_cleanup.store(std::make_shared<scoped_cleanup_worker>());
     schedule_start_expiry(managed_start_journal());
 #endif

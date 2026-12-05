@@ -86,6 +86,7 @@ public:
         (phase_ != phase::reserved && phase_ != phase::withdrawn)) return false;
     phase_ = phase::withdrawn; return true;
   }
+  bool quiescent() const { return phase_ == phase::empty && owner_.empty(); }
   void release_terminal(const scope &owner) {
     if (same_scope(owner_, owner)) { owner_ = {}; phase_ = phase::empty; }
   }

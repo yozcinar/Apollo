@@ -2,6 +2,7 @@
 // Native-owned start admission. This is not a capability declaration: RTSP,
 // preparation and exact resource recovery integration must precede activation.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -83,6 +84,7 @@ class journal {
   mutable std::mutex state_mutex_;
   table published_;
   bool ready_ = false;
+  std::atomic<bool> load_started_ {false};
   std::set<std::pair<std::string, std::string>> volatile_cancel_;
   std::mutex queue_mutex_;
   std::condition_variable wake_;
@@ -396,18 +398,40 @@ public:
   journal &operator=(const journal &) = delete;
   // Called once before exposing endpoints/admission. Missing file is represented
   // by an empty input only by the file adapter after distinguishing I/O errors.
-  bool load(const std::string &bytes) {
+  struct startup_recovery {
+    bool exclusive_writer = false, admission_closed = false, runtime_quiescent = false;
+  };
+  bool load(const std::string &bytes) { return load(bytes, {}); }
+  // Only the first, unpublished startup load may retire an interrupted intent
+  // that never crossed claim(). The native caller attests exclusive file
+  // ownership and no lifecycle/RTSP/display work before exposing admission.
+  // This is not finish_no_effects: no same-runtime reservation is withdrawn.
+  bool load(const std::string &bytes, startup_recovery proof) {
+    if (load_started_.exchange(true)) return false;
     table next;
     if (!canonical_uuid(boot_) || (!bytes.empty() && !decode(bytes, next)))
       return false;
+    std::size_t active = 0;
+    for (const auto &c : next)
+      for (const auto &e : c.second.records)
+        if (unresolved(e) || e.value.state == "streaming") ++active;
+    const bool recover = proof.exclusive_writer && proof.admission_closed && proof.runtime_quiescent &&
+                         bytes.compare(0, 13, "LUMA-START-2\n") == 0 && active == 1;
     bool changed = false;
     for (auto &c : next)
       for (auto &e : c.second.records)
         if (unresolved(e) || e.value.state == "streaming") {
+          const bool unclaimed = recover && !e.tombstone && !e.effects &&
+              e.value.operation_revision == c.second.cursor &&
+              e.intent.expected == c.second.cursor - 1 &&
+              e.value.session.empty() && e.value.app.empty() && e.stream.empty() && e.value.lease.empty() &&
+              ((e.value.state == "accepted" && e.value.cleanup == "none" && !e.value.cancellation_requested && e.value.error == "none") ||
+               (e.value.state == "cancelling" && e.value.cleanup == "blocked" &&
+                e.value.cancellation_requested && e.value.error == "recoveryPending"));
           e.value.cancellation_requested = true;
-          e.value.state = "cancelling";
-          e.value.cleanup = "blocked";
-          e.value.error = "recoveryPending";
+          e.value.state = unclaimed ? "cancelled" : "cancelling";
+          e.value.cleanup = unclaimed ? "none" : "blocked";
+          e.value.error = unclaimed ? "cancelled" : "recoveryPending";
           if (e.value.result_revision == 2147483647)
             return false;
           ++e.value.result_revision;

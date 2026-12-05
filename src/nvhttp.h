@@ -61,6 +61,10 @@ namespace nvhttp {
    * nvhttp::start();
    * @examples_end
    */
+#ifdef LUMA_MANAGED_UI
+  // Main-thread startup only, before all native protocol listeners.
+  void initialize_start_journal();
+#endif
   void start();
 
   std::string
