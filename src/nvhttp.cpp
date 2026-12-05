@@ -947,8 +947,8 @@ namespace nvhttp {
       const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - session.managed_created).count();
       result["pending"] = true;
       result["request_id"] = session.managed_request_id;
-      // Reported name is a display hint, not identity/authentication evidence.
-      result["device_name"] = session.client.name.substr(0,80);
+      // Device names arrive before authentication; keep the pending UI neutral.
+      result["device_name"] = "Your Mac";
       result["expires_in"] = std::max<int64_t>(0,120-elapsed);
       break;
     }
