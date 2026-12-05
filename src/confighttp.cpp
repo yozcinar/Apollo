@@ -1291,7 +1291,7 @@ namespace confighttp {
       bool approved = false;
       if (!request_id.empty() && request_id.size() <= 64) {
         approved = cancel ? nvhttp::cancel_managed_pairing(request_id) :
-          nvhttp::approve_managed_pairing(request_id,input.value("pin",""),input.value("name","Luma Mac"));
+          nvhttp::approve_managed_pairing(request_id,input.value("pin",""),input.value("name","Luma Mac"),input.value("client_certificate_sha256",""));
       }
       send_response(response,nlohmann::json{{"status",approved},{"error",approved ? "" : "Request expired or unavailable"}});
     } catch (const std::exception &) { bad_request(response,request,"Invalid pairing request"); }

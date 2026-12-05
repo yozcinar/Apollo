@@ -937,6 +937,17 @@ namespace nvhttp {
     return complete_pin(std::begin(map_id_sess)->second, std::move(pin), std::move(name));
   }
 #ifdef LUMA_MANAGED_UI
+  // DER identity, never PEM textual bytes. Only exposed by authenticated loopback APIs.
+  std::string managed_certificate_fingerprint(const std::string &pem) {
+    auto certificate = crypto::x509(pem);
+    if (!certificate) return {};
+    unsigned char bytes[EVP_MAX_MD_SIZE];
+    unsigned int count = 0;
+    if (X509_digest(certificate.get(), EVP_sha256(), bytes, &count) != 1 || count != 32) return {};
+    auto fingerprint = util::hex_vec(bytes, bytes + count, true);
+    std::transform(fingerprint.begin(),fingerprint.end(),fingerprint.begin(),[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return fingerprint;
+  }
   nlohmann::json managed_pairing_status() {
     std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
     expire_managed_pairing();
@@ -946,6 +957,7 @@ namespace nvhttp {
       const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - session.managed_created).count();
       result["pending"] = true;
       result["request_id"] = session.managed_request_id;
+      result["client_certificate_sha256"] = managed_certificate_fingerprint(session.client.cert);
       // Device names arrive before authentication; keep the pending UI neutral.
       result["device_name"] = "Your Mac";
       result["expires_in"] = std::max<int64_t>(0,120-elapsed);
@@ -953,12 +965,13 @@ namespace nvhttp {
     }
     return result;
   }
-  bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name) {
+  bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name, const std::string &certificate_sha256) {
     std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
     expire_managed_pairing();
     if (pin.size() != 4 || !std::all_of(pin.begin(),pin.end(),[](unsigned char c) { return c >= '0' && c <= '9'; })) return false;
     for (auto &[id, session] : map_id_sess) {
-      if (session.managed_request_id == request_id && managed_waiting(session))
+      if (session.managed_request_id == request_id && managed_waiting(session) &&
+          (certificate_sha256.empty() || (certificate_sha256.size() == 64 && managed_certificate_fingerprint(session.client.cert) == certificate_sha256)))
         return complete_pin(session,std::move(pin),std::move(name));
     }
     return false;
@@ -1118,6 +1131,9 @@ namespace nvhttp {
       nlohmann::json named_cert_node;
       named_cert_node["name"] = named_cert->name;
       named_cert_node["uuid"] = named_cert->uuid;
+#ifdef LUMA_MANAGED_UI
+      named_cert_node["certificate_sha256"] = managed_certificate_fingerprint(named_cert->cert);
+#endif
       named_cert_node["display_mode"] = named_cert->display_mode;
       named_cert_node["perm"] = static_cast<uint32_t>(named_cert->perm);
       named_cert_node["enable_legacy_ordering"] = named_cert->enable_legacy_ordering;

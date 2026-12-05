@@ -102,7 +102,7 @@ namespace nvhttp {
 
 #ifdef LUMA_MANAGED_UI
   nlohmann::json managed_pairing_status();
-  bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name);
+  bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name, const std::string &certificate_sha256);
   bool cancel_managed_pairing(const std::string &request_id);
 #endif
 
