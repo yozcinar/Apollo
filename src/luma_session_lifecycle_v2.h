@@ -130,7 +130,10 @@ class close_service {
      if(!op->display.session_matches(state.session,state.app,state.owner)||(display_guard::active_token!=op->lease&&!(op->restored.load()&&display_guard::active_token.empty()))||proc::managed_session.begin_owned_end(id,state.session,state.app,state.owner)!=end_result::started)return {{"schemaVersion",2},{"errorCode","sessionChanged"}};
      op->value["state"]="accepted";op->value["errorCode"]="none";queue.push_back(op);wake.notify_one();return op->value;
     }
-    if(op->request_signature!=signature){auto normalized=request;normalized["action"]="graceful";if(!op->force||normalized.dump()!=op->request_signature)return {{"schemaVersion",2},{"errorCode","operationChanged"}};}
+    // Reconciliation may have completed a graceful close before a late Force
+    // replay. Return that same receipt, as the terminal cache does; never queue
+    // new effects or accept a changed original target/revision/owner tuple.
+    if(op->request_signature!=signature){auto normalized=request;normalized["action"]="graceful";if((!op->force&&op->value["state"]!="stopped")||normalized.dump()!=op->request_signature)return {{"schemaVersion",2},{"errorCode","operationChanged"}};}
     return op->value;
    }
    if(action=="force")return {{"schemaVersion",2},{"errorCode","missingTarget"}};
