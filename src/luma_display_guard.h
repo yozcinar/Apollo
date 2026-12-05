@@ -97,31 +97,56 @@ inline bool heartbeat_fresh(const std::shared_ptr<heartbeat_page>&page){
 inline void heartbeat(){auto page=std::atomic_load(&heartbeat_state);if(page)InterlockedExchange64(page->value,(LONG64)GetTickCount64());}
 inline bool stream_active(const std::string&t){handle event(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));return event.value&&WaitForSingleObject(event.value,0)==WAIT_OBJECT_0&&heartbeat_fresh(open_heartbeat(t,false));}
 
+inline fs::path recovery_file(){return root()/L"config"/L"display-recovery.json";}
+inline void recovery_status(const std::string&t,const char*state,int attempt){try{
+ if(!current(t))return;
+ auto temporary=recovery_file();temporary+=L".tmp";
+ {std::ofstream out(temporary);out<<json{{"token",t},{"state",state},{"attempt",attempt},{"tick",GetTickCount64()}}.dump();out.flush();if(!out)return;}
+ if(current(t))MoveFileExW(temporary.c_str(),recovery_file().c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+ }catch(...) {}}
+inline bool recovery_failed(){try{std::ifstream input(recovery_file());json state;input>>state;return state.at("state")=="pending"&&current(state.at("token").get<std::string>());}catch(...){return false;}}
+// Start/retry recovery independently. Do not reset a release event, rewrite a
+// lease, or revive its heartbeat just because a user presses Try again.
+inline void retry_recovery(){try{
+ auto j=read();auto t=j.at("token").get<std::string>();
+ handle existing(OpenMutexW(SYNCHRONIZE|MUTEX_MODIFY_STATE,FALSE,event_name(t,L"-watcher").c_str()));
+ if(existing.value){auto reason=WaitForSingleObject(existing.value,0);if(reason==WAIT_TIMEOUT)return;if(reason==WAIT_OBJECT_0||reason==WAIT_ABANDONED)ReleaseMutex(existing.value);}
+ auto path=root()/L"LumaDisplayGuard.exe";
+ std::wstring command=L"\""+path.wstring()+L"\" --luma-display-recover-stale";
+ STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION info{};
+ if(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,root().c_str(),&startup,&info)){CloseHandle(info.hThread);CloseHandle(info.hProcess);log("independent recovery retry requested "+t);}
+ }catch(const std::exception&e){log(std::string("recovery retry unavailable: ")+e.what());}}
 inline bool restore(const std::string&t,bool normal){
- for(int attempt=0;attempt<30;attempt++){
+ for(int attempt=0;attempt<40;attempt++){
+  recovery_status(t,"retrying",attempt+1);
   if(!current(t)){log("skip replaced lease "+t);return true;}
   try{
    auto j=read();handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
    topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
    for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
    auto decision=guard_policy::decide({true,alive,normal,foreign,other_host_busy()||(alive&&stream_active(t)),own,matches(baseline,active)});
-   if(decision==guard_policy::action::already_restored){remove_owned(j);if(current(t))fs::remove(file());log("already restored "+t);return true;}
+   if(decision==guard_policy::action::already_restored){remove_owned(j);recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("already restored "+t);return true;}
    if(decision==guard_policy::action::restore){
     if(!current(t))return true;
     // Validate the exact stored physical arrangement before applying it. No
     // unscoped /extend fallback may override another user's current layout.
+    LONG restore_code=ERROR_SUCCESS;
     if(!baseline.paths.empty()){
      auto flags=SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES;
      auto code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_VALIDATE);
      if(!code)code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_APPLY|SDC_SAVE_TO_DATABASE);
-     if(code){log("restore retry code "+std::to_string(code));Sleep(500);continue;}
+     restore_code=code;
+     if(code)log("restore retry code "+std::to_string(code));
     }
+    if(!restore_code){
     remove_owned(j);
-    if(matches(baseline,query())){if(current(t))fs::remove(file());log("restored "+t);return true;}
+    if(matches(baseline,query())){recovery_status(t,"restored",attempt+1);if(current(t))fs::remove(file());log("restored "+t);return true;}
+    }
    }
   }catch(const std::exception&e){log(std::string("recovery retry: ")+e.what());}
-  Sleep(500);
+  Sleep(attempt==0?500:attempt==1?1000:attempt==2?2000:5000);
  }
+ recovery_status(t,"pending",40);
  log("recovery pending; ownership/device state prevented safe restoration "+t);return false;
 }
 inline int guardian(const std::string&t,bool stale=false){
@@ -174,7 +199,13 @@ inline int guardian(const std::string&t,bool stale=false){
     }
    }
   }
-  return restore(t,false)?0:4;
+  bool authorized=false;
+  if(alive){
+   handle release(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-release").c_str()));
+   authorized=recovery_failed()||(release.value&&WaitForSingleObject(release.value,0)==WAIT_OBJECT_0);
+   if(!authorized)return 0;
+  }
+  return restore(t,authorized)?0:4;
  }catch(const std::exception&e){log(std::string("guardian failed: ")+e.what());return 2;}
 }
 inline handle child,ready_event,release_event,streaming_event,disconnected_event;
@@ -201,11 +232,11 @@ inline void set_streaming(bool active){
 }
 inline bool begin(){try{
  if(!active_token.empty()&&current(active_token)){
-  if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return start_failure::reject("displayRestorePending");
+  if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0){bool failed=recovery_failed();retry_recovery();return start_failure::reject(failed?"displayRestoreFailed":"displayRestorePending");}
   if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return true;
-  if(launch())return true;return start_failure::reject("guardianUnavailable");
+  retry_recovery();return start_failure::reject(recovery_failed()?"displayRestoreFailed":"displayRestorePending");
  }
- if(fs::exists(file())){log("previous recovery must finish before a new display lease");return start_failure::reject("displayLeaseBusy");}
+ if(fs::exists(file())){bool failed=recovery_failed();retry_recovery();log("previous recovery must finish before a new display lease");return start_failure::reject(failed?"displayRestoreFailed":"displayRestorePending");}
  auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return start_failure::reject("displayLeaseBusy");}
  if(other_host_busy()){log("another host is busy; display lease refused");return start_failure::reject("anotherHostBusy");}
  active_token=new_token();auto start=creation(GetCurrentProcess());if(!start)return start_failure::reject("guardianUnavailable");
