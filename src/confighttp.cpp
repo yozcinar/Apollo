@@ -38,6 +38,7 @@
 #include "platform/common.h"
 #include "process.h"
 #include "luma_start_failure.h"
+#include "luma_display_guard.h"
 #include "utility.h"
 #include "uuid.h"
 
@@ -601,7 +602,7 @@ namespace confighttp {
       {"virtualDisplay",config::video.headless_mode},
       {"keepPhysicalDisplays",config::video.dd.configuration_option==config::video_t::dd_t::config_option_e::ensure_primary},
       {"driverReady",ready},{"supported",lumaDisplaySettingsSupported()},
-      {"busy",!rtsp_stream::get_all_session_uuids().empty() || proc::proc.virtual_display || proc::managed_session.closing}};
+      {"busy",!rtsp_stream::get_all_session_uuids().empty() || proc::proc.virtual_display || proc::managed_session.closing || proc::managed_session.preparing_display}};
   }
   void getLumaDisplaySettings(resp_https_t response,req_https_t request) {
     if(!authenticate(response,request))return;
@@ -642,7 +643,7 @@ namespace confighttp {
   void getLumaSession(resp_https_t response, req_https_t request) {
     if(!authenticate(response,request)) return;
     luma::session_snapshot state;
-    { std::lock_guard lock(proc::managed_session.mutex); (void)proc::proc.running(); state=proc::managed_session.snapshot(); }
+    { std::lock_guard lock(proc::managed_session.mutex); if(!proc::managed_session.preparing_display)(void)proc::proc.running(); state=proc::managed_session.snapshot(); }
     auto peers=rtsp_stream::get_all_session_uuids();
     auto failure=luma::start_failure::snapshot();
     send_response(response, {{"failureID",failure.id},{"failureCode",failure.code},{"failureOwner",failure.owner},{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
@@ -654,7 +655,7 @@ namespace confighttp {
       auto data=nlohmann::json::parse(request->content.string());
       if(data.size()!=3) throw std::runtime_error("Invalid scope");
       const auto peers=rtsp_stream::get_all_session_uuids();
-      std::lock_guard lock(proc::managed_session.mutex);
+      std::unique_lock lock(proc::managed_session.mutex);
       auto state=proc::managed_session.snapshot();
       if(state.session!=data.at("sessionID").get<std::string>() || state.app!=data.at("appUUID").get<std::string>() ||
          state.owner.empty() || state.owner!=data.at("ownerClientID").get<std::string>()) {
@@ -664,7 +665,15 @@ namespace confighttp {
       if(peers.empty()) {
         ++proc::managed_session.display_epoch;
         if (!proc::proc.release_display()) {
-          send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
+          auto ticket=luma::display_guard::pending_release();
+          lock.unlock();luma::display_guard::await_release(ticket,6000);lock.lock();
+          auto current=proc::managed_session.snapshot();
+          if(current.session!=state.session||current.app!=state.app||current.owner!=state.owner||!rtsp_stream::get_all_session_uuids().empty()){
+            send_response(response,{{"status",true},{"outcome","changed"}});return;
+          }
+          if(!proc::proc.release_display()){
+            send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
+          }
         }
         proc::proc.finish_empty_desktop();
       }

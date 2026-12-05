@@ -263,7 +263,27 @@ inline bool bind(const std::wstring&name,const GUID&guid){try{
  j["bound"]=true;j["ownedLow"]=found->targetInfo.adapterId.LowPart;j["ownedHigh"]=found->targetInfo.adapterId.HighPart;j["ownedTarget"]=found->targetInfo.id;
  j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));write(j);return true;
  }catch(...){return false;}}
-inline bool finish(){if(active_token.empty()||!current(active_token)){active_token.clear();return true;}if(!release_event.value)return false;SetEvent(release_event.value);if(!child.value||WaitForSingleObject(child.value,6000)!=WAIT_OBJECT_0)return false;DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;active_token.clear();child.reset();ready_event.reset();release_event.reset();streaming_event.reset();disconnected_event.reset();return true;}
+struct release_ticket {handle process;std::string token;};
+inline std::shared_ptr<release_ticket> pending_release(){
+ auto result=std::make_shared<release_ticket>();result->token=active_token;
+ HANDLE copy=nullptr;
+ if(child.value&&DuplicateHandle(GetCurrentProcess(),child.value,GetCurrentProcess(),&copy,SYNCHRONIZE,FALSE,0))result->process.reset(copy);
+ return result;
+}
+// Only called after the session lifecycle lock (including outer execute lock)
+// is released. A duplicate handle remains valid if another cleanup closes child.
+inline void await_release(const std::shared_ptr<release_ticket>&ticket,DWORD timeout){if(ticket&&ticket->process.value)WaitForSingleObject(ticket->process.value,timeout);}
+inline bool release_pending(){return owns_current_lease()&&release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0;}
+inline bool finish(){
+ if(active_token.empty()||!current(active_token)){active_token.clear();return true;}
+ if(!release_event.value)return false;
+ SetEvent(release_event.value);
+ // Never block a lifecycle lock. API/preparation callers can wait outside it.
+ if(!child.value||WaitForSingleObject(child.value,0)!=WAIT_OBJECT_0)return false;
+ DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;
+ active_token.clear();std::atomic_store(&heartbeat_state,std::shared_ptr<heartbeat_page>{});
+ child.reset();ready_event.reset();release_event.reset();streaming_event.reset();disconnected_event.reset();return true;
+}
 inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}
 inline int controlled_test(bool freeze=false){
  wchar_t allowed[8]{};if(GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)!=1||allowed[0]!=L'1')return 2;

@@ -166,7 +166,7 @@ namespace proc {
 
   void proc_t::launch_input_only() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing) return;
+    if(managed_session.closing||managed_session.preparing_display) return;
     managed_session.cleared();
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
@@ -181,8 +181,8 @@ namespace proc {
   }
 
   int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
-    std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing) return 503;
+    std::unique_lock lifecycle_lock(managed_session.mutex);
+    if(managed_session.closing || managed_session.preparing_display) return 503;
     if (_app_id == input_only_app_id) {
       terminate(false, false);
       std::this_thread::sleep_for(1s);
@@ -242,7 +242,7 @@ namespace proc {
     }
 
 #ifdef LUMA_MANAGED_UI
-    if (!prepare_display(launch_session)) {
+    if (!prepare_display(launch_session, &lifecycle_lock)) {
       release_display();
       managed_session.cleared();
       return 503;
@@ -582,6 +582,7 @@ namespace proc {
 
   int proc_t::running() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+    if(managed_session.preparing_display)return _app_id;
 #ifndef _WIN32
     // On POSIX OSes, we must periodically wait for our children to avoid
     // them becoming zombies. This must be synchronized carefully with
@@ -622,8 +623,25 @@ namespace proc {
     return 0;
   }
 
-  bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
-    std::lock_guard lifecycle_lock(managed_session.mutex);
+  bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock) {
+    std::unique_lock lifecycle_lock(managed_session.mutex);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(managed_session.preparing_display)return luma::start_failure::reject("displayLeaseBusy");
+    auto complete_release=[&](){
+      if(release_display())return true;
+      auto expected=managed_session.snapshot();bool expected_release=managed_session.release_display;auto ticket=luma::display_guard::pending_release();
+      managed_session.preparing_display=true;
+      lifecycle_lock.unlock();if(outer_lock)outer_lock->unlock();
+      luma::display_guard::await_release(ticket,6000);
+      if(outer_lock)outer_lock->lock();lifecycle_lock.lock();
+      managed_session.preparing_display=false;
+      auto now=managed_session.snapshot();
+      if(now.session!=expected.session||now.app!=expected.app||now.owner!=expected.owner||managed_session.release_display!=expected_release)return luma::start_failure::reject("displayLeaseBusy");
+      if(!release_display())return luma::start_failure::reject("displayRestorePending");
+      return true;
+    };
+    if(luma::display_guard::release_pending()&&!complete_release())return false;
+#endif
     #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     luma::start_failure::begin(launch_session->unique_id);
     #endif
@@ -667,7 +685,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       // not a general resolution-update API. Finish the old lease, then create
       // a fresh owned display for the new negotiated mode. Never touch the game.
 #ifdef LUMA_MANAGED_UI
-      if(!release_display()||!luma::display_guard::begin())return false;
+      if(!complete_release()||!luma::display_guard::begin())return false;
 #else
       if(VDISPLAY::changeDisplaySettings(platf::from_utf8(this->display_name).c_str(),render_width,render_height,fps)!=ERROR_SUCCESS)return false;
       launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
@@ -1837,7 +1855,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 
   void refresh(const std::string &file_name, bool needs_terminate) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing) return;
+    if(managed_session.closing||managed_session.preparing_display) return;
     if (needs_terminate) {
       proc.terminate(false, false);
     }
