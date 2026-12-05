@@ -889,12 +889,50 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       }
     }
 
+#ifdef LUMA_MANAGED_UI
+    if(this->virtual_display){
+      // Display geometry is an explicit Luma streaming intent, independent of
+      // the optional "optimize game settings" flag. Applying topology with a
+      // null resolution otherwise restores Windows' previous 16:9 mode.
+      auto display_config=config::video;
+      display_config.dd.resolution_option=config::video_t::dd_t::resolution_option_e::disabled;
+      display_config.dd.refresh_rate_option=config::video_t::dd_t::refresh_rate_option_e::disabled;
+      display_config.dd.mode_remapping={};
+      auto parsed=display_device::parse_configuration(display_config,*launch_session);
+      auto* exact=std::get_if<display_device::SingleDisplayConfiguration>(&parsed);
+      if(!exact)return luma::start_failure::reject("displayModeUnavailable");
+      exact->m_resolution=display_device::Resolution{(unsigned int)render_width,(unsigned int)render_height};
+      const int hz=launch_session->fps<1000?launch_session->fps*1000:launch_session->fps;
+      exact->m_refresh_rate=display_device::Rational{(unsigned int)hz,1000};
+      display_device::configure_display(*exact);
+    }else display_device::configure_display(config::video,*launch_session);
+#else
     display_device::configure_display(config::video, *launch_session);
+#endif
 
     // We should not preserve display state when using virtual display.
     // It is already handled by Windows properly.
     if (this->virtual_display) {
       display_device::reset_persistence();
+#ifdef LUMA_MANAGED_UI
+      // Topology scheduling has drained. Verify the actual owned source again,
+      // after every topology writer and before capture/encoder initialization.
+      const int hz=launch_session->fps<1000?launch_session->fps*1000:launch_session->fps;
+      auto name=platf::from_utf8(this->display_name);
+      DEVMODEW mode{};mode.dmSize=sizeof(mode);
+      if(!EnumDisplaySettingsW(name.c_str(),ENUM_CURRENT_SETTINGS,&mode)||mode.dmPelsWidth!=render_width||mode.dmPelsHeight!=render_height||mode.dmDisplayFrequency!=(DWORD)((hz+500)/1000)){
+        if(VDISPLAY::changeDisplaySettings(name.c_str(),render_width,render_height,hz)!=ERROR_SUCCESS)return luma::start_failure::reject("displayModeUnavailable");
+      }
+      bool verified=false;auto lease=luma::display_guard::read();auto topology=luma::display_guard::query();
+      for(const auto&path:topology.paths){
+        if(!luma::display_guard::owned(path,lease)||path.sourceInfo.modeInfoIdx>=topology.modes.size())continue;
+        const auto&actual=topology.modes[path.sourceInfo.modeInfoIdx].sourceMode;
+        verified=actual.width==render_width&&actual.height==render_height&&path.targetInfo.refreshRate.Denominator&&
+          (unsigned long long)path.targetInfo.refreshRate.Numerator*1000==(unsigned long long)hz*path.targetInfo.refreshRate.Denominator;
+      }
+      if(!verified)return luma::start_failure::reject("displayModeUnavailable");
+      luma::display_guard::log("post-topology mode verified "+std::to_string(render_width)+"x"+std::to_string(render_height)+"@"+std::to_string(hz)+" session="+launch_session->display_owner.session+" stream="+launch_session->display_owner.stream);
+#endif
     }
 
 #else
