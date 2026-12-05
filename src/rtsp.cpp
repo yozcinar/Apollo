@@ -26,6 +26,8 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#include "nvhttp.h"
+#include <future>
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
@@ -489,6 +491,9 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+#ifdef LUMA_MANAGED_UI
+      if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return;
+#endif
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
         return;
@@ -546,19 +551,23 @@ namespace rtsp_stream {
      * @examples_end
      */
     void clear(bool all = true) {
-      auto lg = _session_slots.lock();
-
-      for (auto i = _session_slots->begin(); i != _session_slots->end();) {
-        auto &slot = *(*i);
-        if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
-          stream::session::stop(slot);
-          stream::session::join(slot);
-
-          i = _session_slots->erase(i);
-        } else {
-          i++;
-        }
-      }
+      std::vector<std::shared_ptr<stream::session_t>> drained;
+      {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return all||stream::session::state(*slot)==stream::session::state_e::STOPPING;});}
+      for(auto& session:drained){stream::session::stop(*session);stream::session::join(*session);}
+    }
+    bool cancel_start(const luma::start_intent::scope& owner) {
+      auto completion=std::make_shared<std::promise<bool>>();auto done=completion->get_future();
+      asio::post(io_context,[this,owner,completion]{
+        auto launch=launch_event.view(0s);
+        if(launch&&luma::start_intent::same_scope(launch->start_scope,owner))session_clear(launch->id);
+        std::vector<std::shared_ptr<stream::session_t>> drained;
+        {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return slot&&stream::session::start_scope_matches(*slot,owner);});}
+        // Removing under the slot lock transfers join ownership exactly once.
+        // Existing clear() uses the same transfer, so it cannot double-join.
+        for(auto& session:drained){stream::session::stop(*session);stream::session::join(*session);}
+        completion->set_value(true);
+      });
+      return done.wait_for(5s)==std::future_status::ready&&done.get();
     }
 
     /**
@@ -644,6 +653,8 @@ namespace rtsp_stream {
   void launch_session_raise(std::shared_ptr<launch_session_t> launch_session) {
     server.session_raise(std::move(launch_session));
   }
+  bool cancel_start(const luma::start_intent::scope& scope) {return server.cancel_start(scope);}
+
 
   void launch_session_clear(uint32_t launch_session_id) {
     server.session_clear(launch_session_id);
@@ -1155,6 +1166,9 @@ namespace rtsp_stream {
       return;
     }
 
+#ifdef LUMA_MANAGED_UI
+    if(!nvhttp::managed_start_allowed(session.start_scope,session.unique_id)){respond(sock,session,&option,409,"Conflict",req->sequenceNumber,{});return;}
+#endif
     auto stream_session = stream::session::alloc(config, session);
     server->insert(stream_session);
 
@@ -1166,6 +1180,9 @@ namespace rtsp_stream {
       return;
     }
 
+#ifdef LUMA_MANAGED_UI
+    if(!nvhttp::mark_start_streaming(session.start_scope)){respond(sock,session,&option,409,"Conflict",req->sequenceNumber,{});return;}
+#endif
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
 

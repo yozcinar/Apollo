@@ -2,11 +2,13 @@
 #include "luma_start_journal.h"
 #include <filesystem>
 #include <fstream>
+#include <random>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 namespace luma::start_intent {
@@ -15,12 +17,46 @@ namespace luma::start_intent {
 // are made by journal's single writer, without holding a lifecycle/state lock.
 class journal_file {
   std::filesystem::path path_;
+  bool owned_ = false;
+#ifdef _WIN32
+  HANDLE lock_ = INVALID_HANDLE_VALUE;
+#else
+  int lock_ = -1;
+#endif
 
 public:
   explicit journal_file(const std::filesystem::path &owned_root)
-      : path_(owned_root / "luma-start-intents-v1.bin") {}
+      : path_(owned_root / "luma-start-intents-v1.bin") {
+    auto lock_path = path_;
+    lock_path += ".lock";
+#ifdef _WIN32
+    lock_ = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (lock_ != INVALID_HANDLE_VALUE) {
+      BY_HANDLE_FILE_INFORMATION info{};
+      owned_ = GetFileInformationByHandle(lock_, &info) &&
+               !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+    }
+#else
+    lock_ = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    owned_ = lock_ >= 0 && ::flock(lock_, LOCK_EX | LOCK_NB) == 0;
+#endif
+  }
+  ~journal_file() {
+#ifdef _WIN32
+    if (lock_ != INVALID_HANDLE_VALUE)
+      CloseHandle(lock_);
+#else
+    if (lock_ >= 0)
+      ::close(lock_);
+#endif
+  }
+  journal_file(const journal_file &) = delete;
+  journal_file &operator=(const journal_file &) = delete;
   bool read(std::string &bytes) const {
     bytes.clear();
+    if (!owned_)
+      return false;
     std::error_code ec;
     const auto exists = std::filesystem::exists(path_, ec);
     if (ec)
@@ -38,12 +74,19 @@ public:
     return bool(file) && file.peek() == std::char_traits<char>::eof();
   }
   bool write(const std::string &bytes) const {
-    if (bytes.empty() || bytes.size() > disk_limit)
+    if (!owned_ || bytes.empty() || bytes.size() > disk_limit)
       return false;
     auto temporary = path_;
-    temporary += ".tmp";
+    // Unpredictable exclusive temporary creation avoids truncating a stale or
+    // foreign file in this user-owned data directory. Only our opened file is removed.
+    try {
+      std::random_device random;
+      temporary += ".tmp-" + std::to_string(std::uint64_t(random()) << 32 | random());
+    } catch (...) {
+      return false;
+    }
 #ifdef _WIN32
-    const auto handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    const auto handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
     if (handle == INVALID_HANDLE_VALUE)
       return false;
@@ -64,7 +107,7 @@ public:
     }
     return true;
 #else
-    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0)
       return false;
     std::size_t p = 0;

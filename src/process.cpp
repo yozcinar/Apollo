@@ -31,6 +31,7 @@
 #include "logging.h"
 #include "platform/common.h"
 #include "process.h"
+#include "nvhttp.h"
 #include "luma_display_modes.h"
 #include "httpcommon.h"
 #include "system_tray.h"
@@ -167,7 +168,7 @@ namespace proc {
 
   void proc_t::launch_input_only() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing||managed_session.preparing_display) return;
+    if(managed_session.closing||managed_session.preparing_display||!managed_session.start_operation.empty()) return;
     managed_session.cleared();
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
@@ -184,6 +185,9 @@ namespace proc {
   int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
     std::unique_lock lifecycle_lock(managed_session.mutex);
     if(managed_session.closing || managed_session.preparing_display) return 503;
+#ifdef LUMA_MANAGED_UI
+    if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+#endif
     if (_app_id == input_only_app_id) {
       terminate(false, false);
       std::this_thread::sleep_for(1s);
@@ -196,7 +200,7 @@ namespace proc {
     _app_id = util::from_view(app.id);
     _app_name = app.name;
     _launch_session = launch_session;
-    managed_session.opened({uuid_util::uuid_t::generate().string(), app.uuid, app.id, app.name, launch_session->unique_id});
+    managed_session.opened({launch_session->start_scope.empty()?uuid_util::uuid_t::generate().string():launch_session->start_scope.session, app.uuid, app.id, app.name, launch_session->unique_id});
     allow_client_commands = app.allow_client_commands;
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     auto game_identity=luma::game_process::catalog(app.uuid,app.cmd);
@@ -238,6 +242,11 @@ namespace proc {
     auto fg = util::fail_guard([&]() {
       // Restore to user defined output name
       config::video.output_name = this->initial_display;
+#ifdef LUMA_MANAGED_UI
+      // Cancel preserves the exact game/process, even if it spawned just before
+      // cancellation. The independent scoped cleanup owns display/stream drain.
+      if(!launch_session->start_scope.empty()&&!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return;
+#endif
       terminate();
 #if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
       display_device::revert_configuration();
@@ -261,6 +270,7 @@ namespace proc {
     }
 #endif
     if (!prepare_display(launch_session, &lifecycle_lock)) {
+      if(!launch_session->start_scope.empty()&&!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
       release_display();
       managed_session.cleared();
       return 503;
@@ -484,6 +494,9 @@ namespace proc {
                                               find_working_directory(cmd.do_cmd, _env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << cmd.do_cmd << "] elevated: " << cmd.elevated;
+#ifdef LUMA_MANAGED_UI
+      if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+#endif
       auto child = platf::run_command(cmd.elevated, true, cmd.do_cmd, working_dir, _env, _pipe.get(), ec, nullptr);
 
       if (ec) {
@@ -499,6 +512,19 @@ namespace proc {
         }
       }
 
+#ifdef LUMA_MANAGED_UI
+      if(!launch_session->start_scope.empty()){
+        while(child.running()){
+          if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id)){
+            std::error_code stop_error;child.terminate(stop_error);
+            const bool exited=!stop_error&&child.wait_for(std::chrono::milliseconds(100));
+            if(!exited)nvhttp::managed_start_effect_unknown(launch_session->start_scope);
+            return 503;
+          }
+          child.wait_for(std::chrono::milliseconds(100));
+        }
+      }else
+#endif
       child.wait();
       auto ret = child.exit_code();
       if (ret != 0 && ec != std::errc::permission_denied) {
@@ -513,6 +539,9 @@ namespace proc {
     _env["APOLLO_APP_STATUS"] = "RUNNING";
 
     for (auto &cmd : _app.detached) {
+#ifdef LUMA_MANAGED_UI
+      if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+#endif
       boost::filesystem::path working_dir = _app.working_dir.empty() ?
                                               find_working_directory(cmd, _env) :
                                               boost::filesystem::path(_app.working_dir);
@@ -525,6 +554,9 @@ namespace proc {
       }
     }
 
+#ifdef LUMA_MANAGED_UI
+    if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return 503;
+#endif
     if (_app.cmd.empty() || adopting_game) {
       BOOST_LOG(info) << "No commands configured, showing desktop..."sv;
       placebo = true;
@@ -546,7 +578,40 @@ namespace proc {
     _app_launch_time = std::chrono::steady_clock::now();
 
   #ifdef _WIN32
-    auto resetHDRThread = std::thread([this, enable_hdr = launch_session->enable_hdr]{
+    const auto hdr_scope=launch_session->start_scope;
+    const auto hdr_display=this->display_name;
+#ifdef LUMA_MANAGED_UI
+    const auto hdr_lease=luma::display_guard::active_token;
+#endif
+    auto resetHDRThread = std::thread([this, hdr_scope, hdr_display,
+#ifdef LUMA_MANAGED_UI
+      hdr_lease,
+#endif
+      enable_hdr = launch_session->enable_hdr]{
+#ifdef LUMA_MANAGED_UI
+      if(!hdr_scope.empty()){
+        // Every delayed callback keeps the complete immutable owner. It cannot
+        // discover a successor's display through mutable proc_t fields.
+        for(int attempt=0;attempt<30&&is_changing_settings_going_to_fail();++attempt){
+          if(!nvhttp::managed_start_allowed(hdr_scope))return;
+          std::this_thread::sleep_for(100ms);
+        }
+        std::lock_guard lock(managed_session.mutex);
+        const luma::display_owner expected{hdr_scope.session,hdr_scope.app,hdr_scope.client,hdr_scope.stream};
+        if(!nvhttp::managed_start_allowed(hdr_scope)||luma::display_guard::active_owner!=expected||
+          luma::display_guard::active_token!=hdr_lease||this->display_name!=hdr_display||hdr_display.empty())return;
+        auto name=platf::from_utf8(hdr_display);
+        initial_hdr=VDISPLAY::getDisplayHDRByName(name.c_str());mode_changed_display=hdr_display;
+        if(config::video.dd.hdr_option==config::video_t::dd_t::hdr_option_e::automatic){
+          VDISPLAY::setDisplayHDRByName(name.c_str(),false);
+          if(enable_hdr&&nvhttp::managed_start_allowed(hdr_scope))VDISPLAY::setDisplayHDRByName(name.c_str(),true);
+        }else if(initial_hdr&&nvhttp::managed_start_allowed(hdr_scope)){
+          VDISPLAY::setDisplayHDRByName(name.c_str(),false);
+          if(nvhttp::managed_start_allowed(hdr_scope))VDISPLAY::setDisplayHDRByName(name.c_str(),true);
+        }
+        return;
+      }
+#endif
       // Windows doesn't seem to be able to set HDR correctly when a display is just connected / changed resolution,
       // so we have tooggle HDR for the virtual display manually after a delay.
       auto retryInterval = 200ms;
@@ -683,6 +748,7 @@ namespace proc {
     std::unique_lock lifecycle_lock(managed_session.mutex);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if(managed_session.preparing_display)return luma::start_failure::reject("displayLeaseBusy");
+    if((!managed_session.start_operation.empty()&&managed_session.start_operation!=launch_session->start_scope.operation)||!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
     auto complete_release=[&](){
       if(release_display())return true;
       bool recovery_failed=luma::display_guard::recovery_failed();
@@ -705,6 +771,7 @@ namespace proc {
     luma::start_failure::begin(launch_session->unique_id);
     #endif
     auto owner_state=managed_session.snapshot();
+    if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
     launch_session->display_owner={owner_state.session,owner_state.app,owner_state.owner,std::to_string(launch_session->id)};
     // Preparation is not an established stream. Failed retries cannot cancel recovery.
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
@@ -719,6 +786,16 @@ namespace proc {
       BOOST_LOG(error) << "Luma display guardian could not arm. Display preparation stopped before changing topology.";
       return false;
     }
+    if(!launch_session->start_scope.empty()){
+      const auto token=luma::display_guard::active_token;
+      const auto owner=launch_session->display_owner;
+      lifecycle_lock.unlock();if(outer_lock)outer_lock->unlock();
+      const bool bound=nvhttp::bind_start_lease(launch_session->start_scope,token);
+      if(outer_lock)outer_lock->lock();lifecycle_lock.lock();
+      if(!bound||luma::display_guard::active_token!=token||luma::display_guard::active_owner!=owner||
+         !nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
+    }
+
 #endif
     auto place_adopted=[&](){
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
@@ -728,6 +805,9 @@ namespace proc {
     };
     bool prepared=false;
     auto failed_prepare=util::fail_guard([&]{if(!prepared){
+#ifdef LUMA_MANAGED_UI
+if(!launch_session->start_scope.empty()&&!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return;
+#endif
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
 if(luma::start_failure::request_code().empty())luma::start_failure::reject("virtualDisplayUnavailable");
 #endif
@@ -748,7 +828,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 #ifdef LUMA_MANAGED_UI
         if(!luma::display_guard::apply_session_dpi(render_width))return false;
 #endif
-        _launch_session=launch_session;if(!place_adopted())return false;prepared=true;return true;
+        _launch_session=launch_session;if(!place_adopted())return false;if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");prepared=true;return true;
       }
 #ifdef LUMA_MANAGED_UI
       // Measured on the actual SudoVDA driver: advertised modes can change in
@@ -795,7 +875,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
       launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
       config::video.output_name=display_device::map_display_name(this->display_name);
       display_device::configure_display(config::video,*launch_session);
-      display_device::reset_persistence();_launch_session=launch_session;if(!place_adopted())return false;prepared=true;return true;
+      display_device::reset_persistence();_launch_session=launch_session;if(!place_adopted())return false;if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");prepared=true;return true;
 #endif
     }
 #endif
@@ -988,6 +1068,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     }
 #endif
     if(!place_adopted())return false;
+    if(!nvhttp::managed_start_allowed(launch_session->start_scope,launch_session->unique_id))return luma::start_failure::reject("cancelled");
     prepared=true;
     return true;
   }
@@ -2065,7 +2146,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 
   void refresh(const std::string &file_name, bool needs_terminate) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    if(managed_session.closing||managed_session.preparing_display) return;
+    if(managed_session.closing||managed_session.preparing_display||!managed_session.start_operation.empty()) return;
     if (needs_terminate) {
       proc.terminate(false, false);
     }

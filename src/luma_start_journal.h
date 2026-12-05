@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -30,6 +31,15 @@ inline bool canonical_uuid(const std::string &s) {
   }
   return true;
 }
+// Existing native UUIDs are uppercase; only new wire UUIDs are required to
+// be lowercase. Preserve native owner bytes internally and canonicalize on wire.
+inline std::string lower_uuid(std::string value) {
+  for (auto &c : value)
+    if (c >= 'A' && c <= 'F')
+      c = char(c - 'A' + 'a');
+  return canonical_uuid(value) ? value : std::string{};
+}
+inline bool native_uuid(const std::string &value) { return !lower_uuid(value).empty(); }
 inline bool positive_app(const std::string &s) {
   if (s.empty() || s.size() > 10 || s[0] == '0')
     return false;
@@ -178,7 +188,7 @@ class journal {
     for (std::uint32_t i = 0; i < count; ++i) {
       std::string id;
       std::uint32_t cursor, required, n;
-      if (!get(in, p, id) || !canonical_uuid(id) || rows.count(id) || !get(in, p, cursor) ||
+      if (!get(in, p, id) || !native_uuid(id) || rows.count(id) || !get(in, p, cursor) ||
           cursor > 2147483647 || !get(in, p, required) || required != 1 || !get(in, p, n) ||
           n > terminal_limit + 1)
         return false;
@@ -219,7 +229,7 @@ class journal {
                      "recoveryPending", "privacyApprovalRequired", "unknown"}))
           return false;
         if ((!r.session.empty() || !r.app.empty()) &&
-            (!canonical_uuid(r.session) || !canonical_uuid(r.app)))
+            (!native_uuid(r.session) || !native_uuid(r.app)))
           return false;
         if (!r.lease.empty() &&
             (r.session.empty() || r.lease.size() != 32 ||
@@ -345,7 +355,7 @@ class journal {
 
 public:
   journal(std::string boot, std::function<bool(const std::string &)> persist)
-      : boot_(std::move(boot)), persist_(std::move(persist)), writer_([this] {
+      : boot_(lower_uuid(std::move(boot))), persist_(std::move(persist)), writer_([this] {
           for (;;) {
             std::function<void()> job;
             {
@@ -424,6 +434,50 @@ public:
       }
     return base(op, c->second.cursor);
   }
+  std::optional<request> intent(const std::string &client, const std::string &op) const {
+    std::lock_guard lock(state_mutex_);
+    auto ci = published_.find(client);
+    if (!ready_ || ci == published_.end())
+      return std::nullopt;
+    for (const auto &e : ci->second.records)
+      if (e.intent.operation == op && !e.tombstone)
+        return e.intent;
+    return std::nullopt;
+  }
+  std::optional<std::string> stream_for(const std::string &client, const std::string &op) const {
+    std::lock_guard lock(state_mutex_);
+    auto ci = published_.find(client);
+    if (!ready_ || ci == published_.end())
+      return {};
+    for (const auto &e : ci->second.records)
+      if (e.intent.operation == op && !e.stream.empty())
+        return e.stream;
+    return {};
+  }
+  bool matches_scope(const std::string &client, const std::string &op, const std::string &session,
+                     const std::string &app, const std::string &stream) const {
+    std::lock_guard lock(state_mutex_);
+    auto ci = published_.find(client);
+    if (!ready_ || ci == published_.end() || volatile_cancel_.count({client, op}))
+      return false;
+    for (const auto &e : ci->second.records)
+      if (e.intent.operation == op)
+        return !e.value.cancellation_requested && e.value.session == session &&
+               e.value.app == app && e.stream == stream &&
+               (e.value.state == "executing" || e.value.state == "awaitingStream" ||
+                e.value.state == "streaming");
+    return false;
+  }
+  bool has_active() const {
+    std::lock_guard lock(state_mutex_);
+    if (!ready_)
+      return true;
+    for (const auto &client : published_)
+      for (const auto &e : client.second.records)
+        if (unresolved(e) || e.value.state == "streaming")
+          return true;
+    return false;
+  }
   bool required(const std::string &client) const {
     std::lock_guard lock(state_mutex_);
     auto c = published_.find(client);
@@ -434,7 +488,7 @@ public:
     return outstanding_;
   }
   result begin(request q) {
-    if (!canonical_uuid(q.client) || !canonical_uuid(q.operation) || q.expected < 0 ||
+    if (!native_uuid(q.client) || !canonical_uuid(q.operation) || q.expected < 0 ||
         !positive_app(q.app_id) || !one_of(q.kind, {"play", "resume"}) ||
         (q.kind == "play" && (!q.expected_session.empty() || !q.expected_app.empty())) ||
         (q.kind == "resume" &&
@@ -456,9 +510,10 @@ public:
       }
       if (c.cursor != q.expected)
         return rejected(q.operation, "revisionChanged", c.cursor);
-      for (const auto &e : c.records)
-        if (unresolved(e))
-          return rejected(q.operation, "busy", c.cursor);
+      for (const auto &client : next)
+        for (const auto &e : client.second.records)
+          if (unresolved(e) || e.value.state == "streaming")
+            return rejected(q.operation, "busy", c.cursor);
       if (c.cursor == 2147483647)
         return rejected(q.operation, "limit", c.cursor);
       entry e;
@@ -475,7 +530,7 @@ public:
     });
   }
   result cancel(const std::string &client, const std::string &op, std::int32_t expected) {
-    if (!canonical_uuid(client) || !canonical_uuid(op) || expected < 0)
+    if (!native_uuid(client) || !canonical_uuid(op) || expected < 0)
       return rejected(op, "invalid");
     {
       std::lock_guard lock(state_mutex_);
@@ -553,9 +608,9 @@ public:
   }
   result claim(const std::string &client, const std::string &op, std::int32_t revision,
                const std::string &session, const std::string &app, const std::string &stream) {
-    if (!canonical_uuid(session) || !canonical_uuid(app) || !positive_app(stream))
+    if (!native_uuid(session) || !native_uuid(app) || !positive_app(stream))
       return rejected(op, "invalid");
-    return mutate(client, op, [=](table &next) {
+    return mutate(client, op, [this, client, op, revision, session, app, stream](table &next) {
       auto ci = next.find(client);
       if (ci == next.end())
         return rejected(op, "operationChanged");
@@ -570,8 +625,8 @@ public:
       }
       if (clock::now() >= e->deadline)
         return rejected(op, "expired", c.cursor);
-      if (e->intent.kind == "resume" &&
-          (session != e->intent.expected_session || app != e->intent.expected_app))
+      if (e->intent.kind == "resume" && (lower_uuid(session) != e->intent.expected_session ||
+                                         lower_uuid(app) != e->intent.expected_app))
         return rejected(op, "sessionChanged", c.cursor);
       if (revision == 2147483647)
         return rejected(op, "limit", c.cursor);
@@ -584,13 +639,36 @@ public:
       return commit(std::move(next), client, op);
     });
   }
+  result bind_lease(const std::string &client, const std::string &op, const std::string &session,
+                    const std::string &app, const std::string &stream, const std::string &lease) {
+    if (lease.size() != 32 || lease.find_first_not_of("0123456789abcdef") != std::string::npos)
+      return rejected(op, "invalid");
+    return mutate(client, op, [this, client, op, session, app, stream, lease](table &next) {
+      auto ci = next.find(client);
+      if (ci == next.end())
+        return rejected(op, "operationChanged");
+      auto &c = ci->second;
+      auto e = find(c, op);
+      if (!e || e->value.session != session || e->value.app != app || e->stream != stream ||
+          !e->effects)
+        return rejected(op, "operationChanged", c.cursor);
+      if (!e->value.lease.empty())
+        return e->value.lease == lease ? current(*e, c.cursor)
+                                       : rejected(op, "sessionChanged", c.cursor);
+      if (e->value.result_revision == 2147483647)
+        return rejected(op, "limit", c.cursor);
+      e->value.lease = lease;
+      ++e->value.result_revision;
+      return commit(std::move(next), client, op);
+    });
+  }
   result transition(const std::string &client, const std::string &op, std::int32_t revision,
                     const std::string &state, const std::string &lease) {
     if (!one_of(state, {"awaitingStream", "streaming"}) ||
-        (!lease.empty() && lease != "none" &&
+        (!lease.empty() &&
          (lease.size() != 32 || lease.find_first_not_of("0123456789abcdef") != std::string::npos)))
       return rejected(op, "invalid");
-    return mutate(client, op, [=](table &next) {
+    return mutate(client, op, [this, client, op, revision, state, lease](table &next) {
       auto ci = next.find(client);
       if (ci == next.end())
         return rejected(op, "operationChanged");
@@ -607,15 +685,14 @@ public:
       if (revision == 2147483647)
         return rejected(op, "limit", c.cursor);
       e->value.state = state;
-      if (lease != "none")
-        e->value.lease = lease;
+      e->value.lease = lease;
       ++e->value.result_revision;
       return commit(std::move(next), client, op);
     });
   }
   result finish(const std::string &client, const std::string &op, bool verified,
-                bool game_preserved) {
-    return mutate(client, op, [=](table &next) {
+                bool game_preserved, const std::string &reason = "privacyApprovalRequired") {
+    return mutate(client, op, [this, client, op, verified, game_preserved, reason](table &next) {
       auto ci = next.find(client);
       if (ci == next.end())
         return rejected(op, "operationChanged");
@@ -629,7 +706,7 @@ public:
         return rejected(op, "limit", c.cursor);
       e->value.cleanup = verified ? "verified" : "blocked";
       e->value.state = verified ? "cancelled" : "cancelling";
-      e->value.error = verified ? "none" : "privacyApprovalRequired";
+      e->value.error = verified ? "none" : reason;
       e->value.game_preserved = game_preserved;
       ++e->value.result_revision;
       return commit(std::move(next), client, op);

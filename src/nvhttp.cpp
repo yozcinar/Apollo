@@ -32,6 +32,8 @@
 #include "platform/common.h"
 #include "process.h"
 #include "luma_start_failure.h"
+#include "luma_start_journal_file.h"
+#include "luma_display_guard.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "system_tray.h"
@@ -208,6 +210,9 @@ namespace nvhttp {
   }
 
   void save_state() {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     nlohmann::json root = nlohmann::json::object();
     // If the state file exists, try to read it.
     if (fs::exists(config::nvhttp.file_state)) {
@@ -291,6 +296,9 @@ namespace nvhttp {
   }
 
   void load_state() {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     if (!fs::exists(config::nvhttp.file_state)) {
       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
       http::unique_id = uuid_util::uuid_t::generate().string();
@@ -375,6 +383,9 @@ namespace nvhttp {
   }
 
   void add_authorized_client(const p_named_cert_t& named_cert_p) {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     client_t &client = client_root;
     client.named_devices.push_back(named_cert_p);
 
@@ -1126,7 +1137,175 @@ namespace nvhttp {
     response->close_connection_after_response = true;
   }
 
+#ifdef LUMA_MANAGED_UI
+  std::atomic<std::shared_ptr<luma::start_intent::journal>> scoped_start_journal;
+  std::shared_ptr<luma::start_intent::journal> managed_start_journal() {
+    return scoped_start_journal.load();
+  }
+  void initialize_start_journal() {
+    auto file=std::make_shared<luma::start_intent::journal_file>(fs::path(config::nvhttp.file_state).parent_path());
+    auto journal=std::make_shared<luma::start_intent::journal>(uuid_util::uuid_t::generate().string(),[file](const std::string& bytes){return file->write(bytes);});
+    std::string bytes;
+    if(!file->read(bytes)||!journal->load(bytes))BOOST_LOG(error)<<"Luma start journal unavailable; participating starts fail closed.";
+    scoped_start_journal.store(std::move(journal));
+  }
+  std::optional<std::string> managed_start_owner(const std::string& fingerprint,bool launch_permission) {
+    if(fingerprint.size()!=64||fingerprint.find_first_not_of("0123456789abcdef")!=std::string::npos)return {};
+    std::lock_guard lock(managed_pairing_mutex);
+    for(const auto& cert:client_root.named_devices) {
+      if(managed_certificate_fingerprint(cert->cert)!=fingerprint)continue;
+      if(!(cert->perm&(launch_permission?PERM::launch:PERM::_allow_view)))return {};
+      if(!luma::start_intent::native_uuid(cert->uuid))return {};
+      return cert->uuid;
+    }
+    return {};
+  }
+  std::mutex unknown_start_effects_mutex;
+  std::set<std::string> unknown_start_effects;
+  bool unknown_start_effects_overflow=false;
+  void managed_start_effect_unknown(const luma::start_intent::scope& owner){
+    if(owner.empty())return;std::lock_guard lock(unknown_start_effects_mutex);
+    if(unknown_start_effects.size()>=32)unknown_start_effects_overflow=true;
+    else unknown_start_effects.insert(owner.client+owner.operation);
+  }
+  bool start_effects_known(const luma::start_intent::scope& owner){
+    std::lock_guard lock(unknown_start_effects_mutex);
+    return !unknown_start_effects_overflow&&!unknown_start_effects.count(owner.client+owner.operation);
+  }
+  bool managed_start_allowed(const luma::start_intent::scope& scope,const std::string& legacy_client) {
+    auto journal=managed_start_journal();
+    if(scope.empty())return journal&&!legacy_client.empty()&&luma::start_intent::legacy_effect(*journal,legacy_client);
+    if(!journal||!luma::start_intent::owned_effect(*journal,scope)||!start_effects_known(scope))return false;
+    const auto intent=journal->intent(scope.client,scope.operation);if(!intent)return false;
+    std::lock_guard lock(managed_pairing_mutex);
+    for(const auto& cert:client_root.named_devices)if(cert->uuid==scope.client)
+      return bool(cert->perm&(intent->kind=="play"?PERM::launch:PERM::_allow_view));
+    return false;
+  }
+  bool bind_start_lease(const luma::start_intent::scope& scope,const std::string& lease) {
+    if(scope.empty())return true;auto journal=managed_start_journal();if(!journal)return false;
+    const auto result=journal->bind_lease(scope.client,scope.operation,scope.session,scope.app,scope.stream,lease);
+    return result.outcome=="accepted"||result.outcome=="noChange";
+  }
+  // One bounded recovery worker. Cancel/query remain independent of lifecycle,
+  // driver and RTSP joins. Intent acceptance never waits for this worker.
+  class scoped_cleanup_worker {
+    std::mutex mutex;std::condition_variable wake;std::deque<luma::start_intent::scope> queue;
+    std::set<std::string> pending;bool stopping=false;std::thread worker;
+    static void drain(const luma::start_intent::scope& owner) {
+      auto journal=managed_start_journal();if(!journal)return;
+      if(!rtsp_stream::cancel_start(owner)){(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}
+      if(!start_effects_known(owner)){(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}
+      bool verified=false,game_preserved=false;std::string reason="recoveryPending";
+      {
+        std::unique_lock<std::recursive_mutex> lifecycle(proc::managed_session.mutex,std::defer_lock);
+        const auto deadline=std::chrono::steady_clock::now()+5s;
+        while(!lifecycle.try_lock()){if(std::chrono::steady_clock::now()>=deadline){(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}std::this_thread::sleep_for(25ms);}
+        auto current=proc::managed_session.snapshot();
+        const luma::display_owner display{owner.session,owner.app,owner.client,owner.stream};
+        if(current.session!=owner.session||current.app!=owner.app||current.owner!=owner.client){lifecycle.unlock();(void)journal->finish(owner.client,owner.operation,false,true,"recoveryPending");return;}
+        game_preserved=proc::proc.get_running_app_uuid()==owner.app;
+#if defined(_WIN32)
+        const auto state=journal->query(owner.client,owner.operation);
+        // Never substitute the currently active lease for a missing journal
+        // token. Exact persisted full owner permits crash-gap reconciliation.
+        if(luma::display_guard::active_owner!=display){reason="recoveryPending";}
+        else if(!state.lease.empty()&&state.lease!=luma::display_guard::active_token){reason="recoveryPending";}
+        else if(luma::display_guard::active_token.empty()){
+          // A removed file alone is not a restoration attestation.
+          reason="recoveryPending";
+        }else if(config::video.dd.configuration_option==config::video_t::dd_t::config_option_e::ensure_only_display){
+          // The new physical-return privacy policy requires explicit approval.
+          // Do not reactivate physical monitors or introduce workstation locks.
+          reason="privacyApprovalRequired";
+        }else{
+          try{
+            const auto lease=luma::display_guard::read();
+            luma::display_guard::topology baseline;
+            baseline.paths=luma::display_guard::unpack<DISPLAYCONFIG_PATH_INFO>(lease.at("paths"));
+            baseline.modes=luma::display_guard::unpack<DISPLAYCONFIG_MODE_INFO>(lease.at("modes"));
+            auto ticket=luma::display_guard::pending_release();
+            (void)proc::proc.release_display(display);
+            lifecycle.unlock();luma::display_guard::await_release(ticket,6000);lifecycle.lock();
+            auto now=proc::managed_session.snapshot();
+            if(now.session==owner.session&&now.app==owner.app&&now.owner==owner.client&&
+               ticket&&ticket->owner==display&&(!state.lease.empty()?ticket->token==state.lease:true)&&
+               luma::display_guard::matches(baseline,luma::display_guard::query())&&
+               (!lease.value("bound",false)||luma::display_guard::owned_target_presence(lease)==luma::display_recovery::target_presence::absent)&&
+               proc::proc.release_display(display)){
+              verified=true;
+              // This existing guard can clear only an exact idle Desktop.
+              if(proc::proc.finish_empty_desktop(display))game_preserved=false;
+            }
+          }catch(...){reason="displayRestoreFailed";}
+        }
+#endif
+        if(verified&&proc::managed_session.start_operation==owner.operation)proc::managed_session.start_operation.clear();
+      }
+      (void)journal->finish(owner.client,owner.operation,verified,game_preserved,reason);
+    }
+  public:
+    scoped_cleanup_worker():worker([this]{for(;;){luma::start_intent::scope owner;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;owner=queue.front();queue.pop_front();}drain(owner);{std::lock_guard lock(mutex);pending.erase(owner.client+owner.operation);}}}){}
+    ~scoped_cleanup_worker(){{std::lock_guard lock(mutex);stopping=true;}wake.notify_one();worker.join();}
+    bool enqueue(const luma::start_intent::scope& owner){if(owner.empty())return false;std::lock_guard lock(mutex);const auto key=owner.client+owner.operation;if(pending.count(key))return true;if(stopping||pending.size()>=32)return false;pending.insert(key);queue.push_back(owner);wake.notify_one();return true;}
+  };
+  std::atomic<std::shared_ptr<scoped_cleanup_worker>> start_cleanup;
+  void queue_start_cleanup(const std::string& client,const std::string& operation) {
+    auto journal=managed_start_journal();auto cleanup=start_cleanup.load();if(!journal||!cleanup)return;
+    const auto state=journal->query(client,operation);const auto stream=journal->stream_for(client,operation);
+    if(!state.cancellation_requested||state.session.empty()||!stream)return;
+    (void)cleanup->enqueue({operation,client,state.session,state.app,*stream});
+  }
+  bool mark_start_streaming(const luma::start_intent::scope& owner){
+    if(owner.empty())return true;auto journal=managed_start_journal();if(!journal)return false;
+    auto state=journal->query(owner.client,owner.operation);
+    auto result=journal->transition(owner.client,owner.operation,state.result_revision,"streaming",state.lease);
+    if(result.outcome=="accepted"&&managed_start_allowed(owner))return true;
+    auto intent=journal->intent(owner.client,owner.operation);if(intent)(void)journal->cancel(owner.client,owner.operation,intent->expected);
+    queue_start_cleanup(owner.client,owner.operation);return false;
+  }
+  nlohmann::json start_state_json(const luma::start_intent::result& r) {
+    return {{"schemaVersion",1},{"bootID",r.boot},{"operationID",r.operation},
+      {"startRevision",r.start_revision},{"operationRevision",r.operation_revision},{"resultRevision",r.result_revision},
+      {"requestOutcome",r.outcome},{"state",r.state},{"cancellationRequested",r.cancellation_requested},
+      {"cleanupOutcome",r.cleanup},{"gamePreserved",r.game_preserved},{"sessionID",luma::start_intent::lower_uuid(r.session)},
+      {"appUUID",luma::start_intent::lower_uuid(r.app)},{"displayLeaseID",r.lease},{"errorCode",r.error}};
+  }
+  nlohmann::json managed_start_action(const nlohmann::json& data,const std::string& action) {
+    const auto failure=[](const char* code){return nlohmann::json{{"errorCode",code}};};
+    auto journal=managed_start_journal();if(!journal)return failure("nativeUnavailable");
+    const auto fingerprint=data.at("engineCertificateFingerprint").get<std::string>();
+    const bool play=action=="begin"&&data.at("kind")=="play";
+    auto client=managed_start_owner(fingerprint,play);if(!client)return failure("unauthorized");
+    const auto operation=data.at("operationID").get<std::string>();
+    if(!luma::start_intent::canonical_uuid(operation))return failure("invalid");
+    luma::start_intent::result result;
+    if(action=="state")result=journal->query(*client,operation);
+    else if(action=="cancel")result=journal->cancel(*client,operation,data.at("expectedStartRevision").get<std::int32_t>());
+    else {
+      luma::start_intent::request q{*client,operation,data.at("expectedStartRevision").get<std::int32_t>(),
+        data.at("kind").get<std::string>(),data.at("appID").get<std::string>(),
+        data.at("expectedSessionID").get<std::string>(),data.at("expectedAppUUID").get<std::string>()};
+      const auto& apps=proc::proc.get_apps();
+      const auto app=std::find_if(apps.begin(),apps.end(),[&](const auto& app){return app.id==q.app_id;});
+      if(app==apps.end()||q.app_id==std::to_string(proc::input_only_app_id)||q.app_id==std::to_string(proc::terminate_app_id))return failure("invalid");
+      if(q.kind=="resume") {
+        std::lock_guard lock(proc::managed_session.mutex);auto current=proc::managed_session.snapshot();
+        if(current.owner!=*client||luma::start_intent::lower_uuid(current.session)!=q.expected_session||luma::start_intent::lower_uuid(current.app)!=q.expected_app||current.app!=app->uuid)return failure("unauthorized");
+      }
+      // No lifecycle/guardian lock survives across the durable writer.
+      result=journal->begin(std::move(q));
+    }
+    if(managed_start_owner(fingerprint,play)!=client)return failure("unauthorized");
+    if(action=="cancel"&&result.cancellation_requested)queue_start_cleanup(*client,operation);
+    return start_state_json(result);
+  }
+#endif
+
   nlohmann::json get_all_clients() {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     client_t &client = client_root;
     std::list<std::string> connected_uuids = rtsp_stream::get_all_session_uuids();
@@ -1265,6 +1444,58 @@ namespace nvhttp {
 
   }
 
+#ifdef LUMA_MANAGED_UI
+  bool claim_start(const args_t& args,const crypto::named_cert_t* cert,const std::string& kind,
+      const std::string& app_id,const std::string& app_uuid,
+      std::shared_ptr<rtsp_stream::launch_session_t> launch,std::string& error) {
+    auto journal=managed_start_journal();
+    if(!journal){error="nativeUnavailable";return false;}
+    if(!journal->required(cert->uuid)){if(journal->has_active()){error="busy";return false;}return true;} // untouched idle legacy client
+    const auto op=luma::start_intent::query_operation(get_arg(args,"uuid",""),args.count("uuid"));
+    if(op.empty()){error="unsupported";return false;}
+    auto intent=journal->intent(cert->uuid,op);auto prior=journal->query(cert->uuid,op);
+    if(!intent||intent->kind!=kind||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
+    std::unique_lock lifecycle(proc::managed_session.mutex);
+    auto current=proc::managed_session.snapshot();
+    if(proc::managed_session.closing||proc::managed_session.preparing_display||!proc::managed_session.start_operation.empty()){error="busy";return false;}
+    if(!current.session.empty()&&(current.owner!=cert->uuid||current.app!=app_uuid)){error="sessionChanged";return false;}
+    if(kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
+    auto session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
+    launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
+    proc::managed_session.start_operation=op;
+    lifecycle.unlock();
+    // Persist immutable session/app/client/stream before any display or command.
+    const auto claimed=journal->claim(cert->uuid,op,prior.result_revision,session,app_uuid,std::to_string(launch->id));
+    lifecycle.lock();auto now=proc::managed_session.snapshot();
+    if(claimed.outcome!="accepted"||proc::managed_session.start_operation!=op||
+       now.session!=current.session||now.app!=current.app||now.owner!=current.owner||!managed_start_allowed(launch->start_scope)){
+      if(proc::managed_session.start_operation==op)proc::managed_session.start_operation.clear();
+      error=claimed.error=="none"?"sessionChanged":claimed.error;return false;
+    }
+    return true;
+  }
+  void release_start_reservation(const luma::start_intent::scope& scope) {
+    if(scope.empty())return;std::lock_guard lock(proc::managed_session.mutex);
+    auto journal=managed_start_journal();if(!journal)return;const auto state=journal->query(scope.client,scope.operation);
+    if(state.state=="executing"||state.state=="cancelling"||state.cleanup=="pending"||state.cleanup=="failed"||state.cleanup=="blocked")return;
+    if(proc::managed_session.start_operation==scope.operation)proc::managed_session.start_operation.clear();
+  }
+  bool publish_start(std::shared_ptr<rtsp_stream::launch_session_t> launch,std::string& error) {
+    if(launch->start_scope.empty()){if(managed_start_allowed(launch->start_scope,launch->unique_id))return true;error="unsupported";return false;}
+    auto journal=managed_start_journal();if(!journal){error="nativeUnavailable";return false;}
+    const auto owner=launch->start_scope;
+    std::string token;
+    {std::lock_guard lock(proc::managed_session.mutex);
+      if(!managed_start_allowed(owner)||proc::managed_session.start_operation!=owner.operation){error="cancelled";return false;}
+      token=luma::display_guard::lease_id_for(owner.session,owner.app,owner.client);
+    }
+    const auto before=journal->query(owner.client,owner.operation);
+    const auto next=journal->transition(owner.client,owner.operation,before.result_revision,"awaitingStream",token);
+    if(next.outcome!="accepted"||!managed_start_allowed(owner)){error=next.error=="none"?"cancelled":next.error;return false;}
+    return true;
+  }
+#endif
+
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -1323,6 +1554,18 @@ namespace nvhttp {
       return;
     }
 
+#ifdef LUMA_MANAGED_UI
+    if(auto starts=managed_start_journal(); starts&&starts->has_active()&&!starts->required(named_cert_p->uuid)){
+      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","busy");return;
+    }
+    if(auto starts=managed_start_journal(); starts&&starts->required(named_cert_p->uuid)){
+      const auto operation=luma::start_intent::query_operation(get_arg(args,"uuid",""),args.count("uuid"));
+      auto intent=starts->intent(named_cert_p->uuid,operation);
+      if(operation.empty()||!intent||intent->kind!="play"||intent->app_id!=appid_str||is_input_only||appid==proc::terminate_app_id||appuuid_str==TERMINATE_APP_UUID){
+        tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","unsupported");return;
+      }
+    }
+#endif
     if (!is_input_only) {
       // Special handling for the "terminate" app
       if (
@@ -1356,6 +1599,20 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, is_input_only, args, named_cert_p);
+#ifdef LUMA_MANAGED_UI
+    std::string start_error;
+    const auto& start_apps=proc::proc.get_apps();
+    const auto start_app=std::find_if(start_apps.begin(),start_apps.end(),[&](const auto& app){return app.id==appid_str;});
+    auto starts=managed_start_journal();
+    if(starts&&starts->required(named_cert_p->uuid)&&(start_app==start_apps.end()||is_input_only)){
+      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","unsupported");return;
+    }
+    if(start_app!=start_apps.end()&&!claim_start(args,named_cert_p,"play",appid_str,start_app->uuid,launch_session,start_error)){
+      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code",start_error);return;
+    }
+    auto start_reservation=util::fail_guard([&]{release_start_reservation(launch_session->start_scope);});
+#endif
+
 
     auto encryption_mode = net::encryption_mode_for_address(request->remote_endpoint().address());
     if (!launch_session->rtsp_cipher && encryption_mode == config::ENCRYPTION_MODE_MANDATORY) {
@@ -1412,7 +1669,10 @@ namespace nvhttp {
         if (no_active_sessions && !proc::proc.virtual_display) {
           display_device::configure_display(config::video, *launch_session);
 #endif
-          if (video::probe_encoders()) {
+    #ifdef LUMA_MANAGED_UI
+      if(!managed_start_allowed(launch_session->start_scope,launch_session->unique_id)){tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","cancelled");return;}
+#endif
+      if (video::probe_encoders()) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
             tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
@@ -1470,6 +1730,11 @@ namespace nvhttp {
     tree.put("root.sessionUrl0", launch_session->rtsp_url_scheme + net::addr_to_url_escaped_string(request->local_endpoint().address()) + ':' + std::to_string(net::map_port(rtsp_stream::RTSP_SETUP_PORT)));
     tree.put("root.gamesession", 1);
 
+#ifdef LUMA_MANAGED_UI
+    if(!publish_start(launch_session,start_error)){
+      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code",start_error);tree.put("root.gamesession",0);tree.put("root.resume",0);return;
+    }
+#endif
     rtsp_stream::launch_session_raise(launch_session);
   }
 
@@ -1525,6 +1790,14 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     auto launch_session = make_launch_session(host_audio, false, args, named_cert_p);
+#ifdef LUMA_MANAGED_UI
+    std::string start_error;
+    if(!claim_start(args,named_cert_p,"resume",std::to_string(current_appid),proc::proc.get_running_app_uuid(),launch_session,start_error)){
+      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code",start_error);return;
+    }
+    auto start_reservation=util::fail_guard([&]{release_start_reservation(launch_session->start_scope);});
+#endif
+
 
     if (!proc::proc.allow_client_commands || !named_cert_p->allow_client_commands) {
       launch_session->client_do_cmds.clear();
@@ -1556,6 +1829,9 @@ namespace nvhttp {
       // encoder matches the active GPU (which could have changed
       // due to hotplugging, driver crash, primary monitor change,
       // or any number of other factors).
+#ifdef LUMA_MANAGED_UI
+      if(!managed_start_allowed(launch_session->start_scope,launch_session->unique_id)){tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code","cancelled");return;}
+#endif
       if (video::probe_encoders()) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
@@ -1584,6 +1860,11 @@ namespace nvhttp {
     tree.put("root.sessionUrl0", launch_session->rtsp_url_scheme + net::addr_to_url_escaped_string(request->local_endpoint().address()) + ':' + std::to_string(net::map_port(rtsp_stream::RTSP_SETUP_PORT)));
     tree.put("root.resume", 1);
 
+#ifdef LUMA_MANAGED_UI
+    if(!publish_start(launch_session,start_error)){
+      tree.put("root.<xmlattr>.status_code",409);tree.put("root.<xmlattr>.luma_error_code",start_error);tree.put("root.gamesession",0);tree.put("root.resume",0);return;
+    }
+#endif
     rtsp_stream::launch_session_raise(launch_session);
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -1789,6 +2070,11 @@ namespace nvhttp {
     auto cert = file_handler::read_file(config::nvhttp.cert.c_str());
     setup(pkey, cert);
 
+#ifdef LUMA_MANAGED_UI
+    initialize_start_journal();
+    start_cleanup.store(std::make_shared<scoped_cleanup_worker>());
+#endif
+
     // resume doesn't always get the parameter "localAudioPlayMode"
     // launch will store it in host_audio
     bool host_audio {};
@@ -1928,6 +2214,9 @@ namespace nvhttp {
 
   void
   erase_all_clients() {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     client_t client;
     client_root = client;
     cert_chain.clear();
@@ -1977,7 +2266,9 @@ namespace nvhttp {
     const bool always_use_virtual_display
   ) {
     find_and_udpate_session_info(uuid, name, newPerm);
-
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     client_t &client = client_root;
     auto it = client.named_devices.begin();
     for (; it != client.named_devices.end(); ++it) {
@@ -2001,6 +2292,10 @@ namespace nvhttp {
 
   bool unpair_client(const std::string_view uuid) {
     bool removed = false;
+    {
+#ifdef LUMA_MANAGED_UI
+    std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
     client_t &client = client_root;
     for (auto it = client.named_devices.begin(); it != client.named_devices.end();) {
       if ((*it)->uuid == uuid) {
@@ -2013,6 +2308,7 @@ namespace nvhttp {
 
     save_state();
     load_state();
+    }
 
     if (removed) {
       auto session = rtsp_stream::find_session(uuid);
@@ -2020,9 +2316,9 @@ namespace nvhttp {
         stop_session(*session, true);
       }
 
-      if (client.named_devices.empty()) {
-        proc::proc.terminate();
-      }
+#ifndef LUMA_MANAGED_UI
+      if (client_root.named_devices.empty())proc::proc.terminate();
+#endif
     }
 
     return removed;

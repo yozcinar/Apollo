@@ -1,3 +1,4 @@
+#include "luma_start_admission.h"
 /**
  * @file src/nvhttp.h
  * @brief Declarations for the nvhttp (GameStream) server.
@@ -223,6 +224,18 @@ namespace nvhttp {
    * nlohmann::json clients = nvhttp::get_all_clients();
    * @examples_end
    */
+#ifdef LUMA_MANAGED_UI
+  std::shared_ptr<luma::start_intent::journal> managed_start_journal();
+  bool managed_start_allowed(const luma::start_intent::scope&,const std::string& legacy_client={});
+  void managed_start_effect_unknown(const luma::start_intent::scope&);
+  bool mark_start_streaming(const luma::start_intent::scope&);
+  void queue_start_cleanup(const std::string&,const std::string&);
+  bool bind_start_lease(const luma::start_intent::scope&,const std::string&);
+  nlohmann::json managed_start_action(const nlohmann::json&,const std::string&);
+#endif
+#ifndef LUMA_MANAGED_UI
+  inline bool managed_start_allowed(const luma::start_intent::scope& scope,const std::string& ={}){return scope.empty();}
+#endif
   nlohmann::json get_all_clients();
 
   /**

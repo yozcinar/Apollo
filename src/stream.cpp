@@ -27,6 +27,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#include "nvhttp.h"
 #include "platform/common.h"
 #include "process.h"
 #include "luma_display_guard.h"
@@ -350,6 +351,7 @@ namespace stream {
 
   struct session_t {
     luma::display_owner display_owner;
+    luma::start_intent::scope start_scope;
     config_t config;
 
     safe::mail_t mail;
@@ -2010,6 +2012,7 @@ namespace stream {
       return session.device_uuid;
     }
 
+    bool start_scope_matches(const session_t& session,const luma::start_intent::scope& owner){return luma::start_intent::same_scope(session.start_scope,owner);}
     bool uuid_match(const session_t &session, const std::string_view& uuid) {
       return session.device_uuid == uuid;
     }
@@ -2155,6 +2158,7 @@ namespace stream {
     int start(session_t &session, const std::string &addr_string) {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
       std::lock_guard lifecycle_lock(proc::managed_session.mutex);
+      if(!nvhttp::managed_start_allowed(session.start_scope,session.device_uuid))return -1;
 #endif
       session.input = input::alloc(session.mail);
 
@@ -2166,6 +2170,13 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
+      bool fully_started=false;
+      auto remove_failed_membership=util::fail_guard([&]{if(!fully_started){
+        auto lock=session.broadcast_ref->control_server._sessions.lock();
+        for(auto it=session.broadcast_ref->control_server._sessions->begin();it!=session.broadcast_ref->control_server._sessions->end();){
+          if(*it==&session)it=session.broadcast_ref->control_server._sessions->erase(it);else ++it;
+        }
+      }});
       // Insert this session into the session list
       {
         auto lg = session.broadcast_ref->control_server._sessions.lock();
@@ -2189,10 +2200,14 @@ namespace stream {
         }
       }
 #endif
+#ifdef LUMA_MANAGED_UI
+      if(!nvhttp::managed_start_allowed(session.start_scope,session.device_uuid))return -1;
+#endif
       session.audioThread = std::thread {audioThread, &session};
       session.videoThread = std::thread {videoThread, &session};
 
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
+      fully_started=true;
 
 
       // If this is the first session, invoke the platform callbacks
@@ -2231,6 +2246,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->display_owner = launch_session.display_owner;
+      session->start_scope = launch_session.start_scope;
       session->device_name = launch_session.device_name;
       session->device_uuid = launch_session.unique_id;
       session->permission = launch_session.perm;

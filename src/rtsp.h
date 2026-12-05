@@ -4,6 +4,7 @@
  */
 #pragma once
 #include "luma_display_owner.h"
+#include "luma_start_admission.h"
 
 // standard includes
 #include <atomic>
@@ -29,6 +30,7 @@ namespace rtsp_stream {
   struct launch_session_t {
     uint32_t id;
     luma::display_owner display_owner;
+    luma::start_intent::scope start_scope;
 
     crypto::aes_t gcm_key;
     crypto::aes_t iv;
@@ -65,6 +67,7 @@ namespace rtsp_stream {
   #endif
   };
 
+  bool cancel_start(const luma::start_intent::scope&);
   void launch_session_raise(std::shared_ptr<launch_session_t> launch_session);
 
   /**

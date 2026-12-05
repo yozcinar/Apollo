@@ -649,6 +649,34 @@ namespace confighttp {
     }catch(...){send_response(response,{{"status",false}});}
   }
 
+  void scopedStartAction(resp_https_t response,req_https_t request,const std::string& action) {
+    // Reject remote clients before auth/parsing and before any native state lookup.
+    if(!request->remote_endpoint().address().is_loopback()){send_unauthorized(response,request);return;}
+    if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+    try {
+      const auto raw=request->content.string();if(raw.size()<2||raw.size()>4096)throw std::runtime_error("Invalid start request");
+      std::vector<std::set<std::string>> keys;bool valid=true;
+      auto callback=[&](int depth,nlohmann::json::parse_event_t event,nlohmann::json& value){
+        if(depth>8){valid=false;return false;}
+        if(event==nlohmann::json::parse_event_t::object_start)keys.emplace_back();
+        else if(event==nlohmann::json::parse_event_t::key){if(keys.empty()||!keys.back().insert(value.get<std::string>()).second)valid=false;}
+        else if(event==nlohmann::json::parse_event_t::object_end){if(keys.empty())valid=false;else keys.pop_back();}
+        else if(event==nlohmann::json::parse_event_t::value&&(value.is_null()||value.is_number_float()||value.is_boolean()))valid=false;
+        return valid;
+      };
+      const auto data=nlohmann::json::parse(raw,callback);if(!valid||!data.is_object())throw std::runtime_error("Invalid start request");
+      std::set<std::string> expected{"schemaVersion","engineCertificateFingerprint","operationID"};
+      if(action!="state")expected.insert("expectedStartRevision");
+      if(action=="begin")for(const auto* field:{"kind","appID","expectedSessionID","expectedAppUUID"})expected.insert(field);
+      if(data.size()!=expected.size())throw std::runtime_error("Invalid start request");
+      for(const auto& field:expected)if(!data.contains(field))throw std::runtime_error("Invalid start request");
+      if(!data.at("schemaVersion").is_number_unsigned()||data.at("schemaVersion")!=1)throw std::runtime_error("Invalid start request");
+      if(action!="state"&&(!data.at("expectedStartRevision").is_number_unsigned()||data.at("expectedStartRevision").get<std::uint64_t>()>2147483647))throw std::runtime_error("Invalid start request");
+      for(const auto& field:expected)if(field!="schemaVersion"&&field!="expectedStartRevision"&&(!data.at(field).is_string()||data.at(field).get_ref<const std::string&>().size()>64))throw std::runtime_error("Invalid start request");
+      auto result=nvhttp::managed_start_action(data,action);if(result.dump().size()>4096)throw std::runtime_error("Oversized start result");send_response(response,result);
+    }catch(...){send_response(response,{{"errorCode","invalid"}});}
+  }
+
   void getLumaSession(resp_https_t response, req_https_t request) {
     if(!authenticate(response,request)) return;
     luma::session_snapshot state;std::string display_lease;
@@ -1761,6 +1789,9 @@ namespace confighttp {
     server.resource["^/api/luma/display-modes$"]["GET"] = getLumaDisplayModes;
     server.resource["^/api/luma/display-settings$"]["GET"] = getLumaDisplaySettings;
     server.resource["^/api/luma/display-settings$"]["POST"] = setLumaDisplaySettings;
+    server.resource["^/api/luma/start/begin$"]["POST"] = [](auto response,auto request){scopedStartAction(response,request,"begin");};
+    server.resource["^/api/luma/start/cancel$"]["POST"] = [](auto response,auto request){scopedStartAction(response,request,"cancel");};
+    server.resource["^/api/luma/start/state$"]["POST"] = [](auto response,auto request){scopedStartAction(response,request,"state");};
     server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
     server.resource["^/api/luma/session/display/release$"]["POST"] = releaseLumaDisplay;
     server.resource["^/api/luma/session/end$"]["POST"] = endLumaSession;
