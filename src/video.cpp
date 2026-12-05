@@ -1920,7 +1920,7 @@ namespace video {
 
   std::shared_ptr<quality_state_t> quality_from_mail(const safe::mail_t& mail) {
     auto value=mail->event<std::shared_ptr<quality_state_t>>(mail::session_quality)->view(0ms);
-    return value ? *value : nullptr;
+    return value;
   }
 
   void retire_quality_encoder(std::unique_ptr<encode_session_t> old,const encoder_t& encoder) {
