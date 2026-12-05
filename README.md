@@ -1,3 +1,95 @@
+# Windows host patch series for Apollo
+
+This branch (`host-patches`) is Apollo at upstream commit `0cd32aba` (v0.4.6 plus later upstream commits) with 69 patches,
+one commit per patch, for running the engine as a managed background program on Windows. All changes keep the GPL-3.0 licence.
+The tree after the last patch commit is the exact source of the shipped `sunshine.exe` (see `scripts/windows/SHIPPED-BUILD.json`).
+
+Proposed tag: `v0.4.6-beta.6` (on the final commit; the patch series ends at the commit named in `SHIPPED-BUILD.json`).
+
+## Build
+
+1. Install MSYS2 UCRT64 with the Apollo Windows build dependencies (see the upstream documentation) and Node.js.
+2. `git clone --recurse-submodules <this repository>` and check out the tag.
+3. `powershell -File scripts/windows/build-engine.ps1` (set `-Msys2Bin` if MSYS2 is not in `C:\msys64`). The web UI is installed with `npm ci` from the committed `package-lock.json` (patch 0069), so the build is reproducible.
+4. `powershell -File scripts/windows/verify-source.ps1` checks that the tree is the shipped source.
+
+The build embeds the product manifest in `scripts/windows/product-manifest-0.6.0-beta.6-195.json`; the resulting `sunshine.exe` reports its product version with the product-info command-line option.
+
+## Patches
+
+| # | Patch |
+|---|---|
+| 0001 | Managed ui no upstream tray |
+| 0002 | Modern mingw pointer declarations |
+| 0003 | Companion request pairing |
+| 0004 | Neutral unverified pairing label |
+| 0005 | Pairing session lifetime |
+| 0006 | Companion certificate binding |
+| 0007 | Managed admin loopback only |
+| 0008 | Session scoped close |
+| 0009 | Session recovery and graceful close |
+| 0010 | Managed background processes |
+| 0011 | Managed virtual display lifecycle |
+| 0012 | Managed display settings |
+| 0013 | Managed display auto compatibility |
+| 0014 | Managed independent display guardian |
+| 0015 | Managed failed resume and independent display grace |
+| 0016 | Managed inactive virtual display activation |
+| 0017 | Managed stream start failure codes |
+| 0018 | Managed configured foreign host ports |
+| 0019 | Managed stream progress heartbeat |
+| 0020 | Managed persistent recovery retry |
+| 0021 | Managed transient display enumeration retry |
+| 0022 | Managed display wait outside session lock |
+| 0023 | Managed guardian test gate and cleanup |
+| 0024 | Managed exhausted recovery retry reachability |
+| 0025 | Managed display lease wait revalidation |
+| 0026 | Managed session owned display leases |
+| 0027 | Managed verified advertised mode switching |
+| 0028 | Managed running game adoption |
+| 0029 | Advertised display mode catalog |
+| 0030 | Owner fenced idle desktop cleanup |
+| 0031 | Preserve requested mode after topology |
+| 0032 | Reconcile restored idle desktop in host |
+| 0033 | Distinguish empty windows job from live process |
+| 0034 | Preserve process launch error and context |
+| 0035 | Launch within unrestricted tracking job |
+| 0036 | Managed host requires administrator |
+| 0037 | Persist advertised modes for umdf driver |
+| 0038 | Product info and capabilities |
+| 0039 | Owned session virtual dpi |
+| 0040 | Adaptive session quality |
+| 0041 | Independent physical display recovery |
+| 0042 | Scoped start intent journal |
+| 0043 | Scoped start native admission |
+| 0044 | Withdraw unused start and expire intents |
+| 0045 | Scoped start http failure status |
+| 0046 | Quality mail pointer view build |
+| 0047 | Host release native v2 |
+| 0048 | Independent session close display recovery |
+| 0049 | Owned session leave v2 |
+| 0050 | Partial game runtime observation |
+| 0051 | Release start lock on stream |
+| 0052 | Leave paused session after display restore |
+| 0053 | Settle blocked start cleanups |
+| 0054 | Settle ended streaming starts |
+| 0055 | Retire unclaimed starts before admission |
+| 0056 | Replay completed close receipts |
+| 0057 | Reconcile cancelled starts and blocked cleanups |
+| 0058 | Managed trust recovery admission fence |
+| 0059 | Place owned game on resume |
+| 0060 | Existing game only admission |
+| 0061 | Display recovery safe adoption |
+| 0062 | Reboot session recovery |
+| 0063 | Complete released start journal |
+| 0064 | Recover monitor by edid identity |
+| 0065 | Recover monitor across display adapters |
+| 0066 | Stable web port bases for existing admission |
+| 0067 | Release start slot after leave |
+| 0068 | Test web port below dynamic range |
+| 0069 | Webui reproducible npm ci |
+
+---
 # Apollo
 
 Apollo is a self-hosted desktop stream host for [Artemis(Moonlight Noir)](https://github.com/ClassicOldSong/moonlight-android). Offering low latency, native client resolution, cloud gaming server capabilities with support for AMD, Intel, and Nvidia GPUs for hardware encoding. Software encoding is also available. A web UI is provided to allow configuration and client pairing from your favorite web browser. Pair from the local server or any mobile device.
