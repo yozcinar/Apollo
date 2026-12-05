@@ -21,6 +21,7 @@
 #include <string>
 #include <algorithm>
 #include <array>
+#include <tuple>
 #include <cwctype>
 #include <memory>
 #include <atomic>
@@ -1002,7 +1003,11 @@ inline topology reboot_remap(const json&lease){
  }
  if(old.paths.size()!=saved.size()||!display_reboot::match_devices(saved,saved))throw std::runtime_error("Reboot baseline is invalid");
  const auto all=reboot_all_paths(),active=query();std::vector<DISPLAYCONFIG_PATH_INFO> selected;
- std::set<std::pair<std::string,UINT32>> sources;
+ std::set<std::tuple<LONG,DWORD,UINT32>> sources;
+ const auto source_key=[](const DISPLAYCONFIG_PATH_INFO& path) {
+  const auto& source=path.sourceInfo;
+  return std::tuple{source.adapterId.HighPart,source.adapterId.LowPart,source.id};
+ };
  std::map<std::string, std::optional<std::string>> identities;
  const auto hardware_identity = [&](const std::string& path) -> const std::optional<std::string>& {
   auto [entry, inserted] = identities.try_emplace(path);
@@ -1012,21 +1017,22 @@ inline topology reboot_remap(const json&lease){
  for(size_t i=0;i<saved.size();++i){
   const auto& d=saved[i];
   std::optional<DISPLAYCONFIG_PATH_INFO> chosen;
-  const auto pick = [&](auto matches_monitor) {
+  const auto pick = [&](bool require_saved_adapter, auto matches_monitor) {
    // Prefer active sources. Reject multiple matching targets even if one
    // target's source is already used by another saved monitor.
    std::optional<DISPLAYCONFIG_PATH_INFO> matching_target;
    for(const auto*set:{&active,&all})for(const auto&p:set->paths){
-    if(!p.targetInfo.targetAvailable||virtual_source(p)||reboot_adapter(p)!=d.adapter)continue;
+    if(!p.targetInfo.targetAvailable||virtual_source(p))continue;
     const auto key=reboot_device(p);
+    if(require_saved_adapter&&key.adapter!=d.adapter)continue;
     if(!matches_monitor(key.monitor))continue;
     if(matching_target&&!same_target(*matching_target,p))throw std::runtime_error("Stable monitor identity ambiguous");
     matching_target=p;
-    if(!chosen&&!sources.count({d.adapter,p.sourceInfo.id}))chosen=p;
+    if(!chosen&&!sources.count(source_key(p)))chosen=p;
    }
   };
   const auto& persisted=saved_hardware[i];
-  pick([&](const std::string& monitor) {
+  pick(true,[&](const std::string& monitor) {
    if (monitor!=d.monitor) return false;
    if (persisted.empty()) return true;
    const auto& current=hardware_identity(monitor);
@@ -1034,12 +1040,12 @@ inline topology reboot_remap(const json&lease){
   });
   if(!chosen){
    const auto identity=persisted.empty()?hardware_identity(d.monitor):std::optional<std::string>{persisted};
-   if(identity) pick([&](const std::string& monitor) { return hardware_identity(monitor)==identity; });
+   if(identity) pick(false,[&](const std::string& monitor) { return hardware_identity(monitor)==identity; });
   }
   if(!chosen)throw std::runtime_error("Saved physical monitor unavailable");
   if(std::any_of(selected.begin(), selected.end(), [&](const auto& p) { return same_target(p, *chosen); }))
    throw std::runtime_error("Saved monitors map to the same target");
-  sources.emplace(d.adapter,chosen->sourceInfo.id);selected.push_back(*chosen);
+  sources.emplace(source_key(*chosen));selected.push_back(*chosen);
  }
  // A new physical monitor or any foreign virtual active path is not ours to disable.
  for(const auto&p:active.paths){
