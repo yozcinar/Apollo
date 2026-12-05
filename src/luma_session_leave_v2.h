@@ -32,6 +32,10 @@ inline json action(const std::string& raw){
       std::lock_guard lifecycle(proc::managed_session.mutex);
       if(!authorized())return failure("unauthorized");
       auto& fence=proc::managed_session;const auto current=fence.snapshot();display=display_guard::active_owner;
+      // After a disconnect the guardian restores the display on its own once the grace period ends, which
+      // clears the active owner while the paused session still exists. The session keeps its display owner,
+      // so Leave can still retire it exactly (the restoration receipt below proves the lease is gone).
+      if(display.empty()&&display_guard::active_token.empty())display=proc::proc.session_display_owner();
       // A resumed session can retain the same session/app/client with a new
       // stream owner. A historical lease must never retire that successor.
       const bool restored=current.session.empty()?

@@ -1272,6 +1272,10 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  luma::display_owner proc_t::session_display_owner()const{
+    std::lock_guard lock(managed_session.mutex);
+    return _launch_session?_launch_session->display_owner:luma::display_owner{};
+  }
   bool proc_t::owns_session_display(const luma::display_owner&owner)const{
     std::lock_guard lock(managed_session.mutex);
     return _launch_session&&_launch_session->display_owner==owner;

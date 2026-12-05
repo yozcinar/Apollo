@@ -154,6 +154,7 @@ namespace proc {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     bool force_close_adopted_game();
     bool owns_session_display(const luma::display_owner& owner) const;
+    luma::display_owner session_display_owner() const;
     std::shared_ptr<void> detach_closed_session(const luma::display_owner& owner,bool force=false);
 #endif
     void terminate(bool immediate = false, bool needs_refresh = true);

@@ -72,7 +72,7 @@ class close_service {
     rtsp_stream::terminate_sessions();{std::lock_guard lock(service.mutex);op->value["streamStopped"]=true;}return true;
    }
    bool restore_display(){
-    if(op->force)return op->restored.load();
+    if(op->force||op->restored.load())return op->restored.load();
     {std::lock_guard lock(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();
      if(!op->display.session_matches(state.session,state.app,state.owner)||display_guard::active_token!=op->lease)return false;
      if(!proc::proc.release_display(op->display))return false;}
@@ -145,10 +145,20 @@ class close_service {
   auto op=std::make_shared<operation>();op->id=id;op->owner=*owner;op->session=request.at("sessionID").get<std::string>();op->target=target;op->lease=request.at("displayLeaseID").get<std::string>();op->processes=selected->processes;op->request_signature=signature;
   {
    std::lock_guard lifecycle(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();
-   if(!close_order::same_scope(op->session,op->owner,op->lease,state.session,state.owner,display_guard::active_token)||!display_guard::token_valid(op->lease)||!display_guard::active_owner.session_matches(state.session,state.app,state.owner))return {{"schemaVersion",2},{"errorCode","sessionChanged"}};
+   // After a disconnect the guardian restores the display on its own once the grace period ends: no lease is
+   // active, but the paused session still exists and keeps its display owner. The restoration receipt proves the
+   // saved lease is gone, so the exact owner/session can still be closed.
+   display_owner restored_owner;
+   if(display_guard::active_token.empty()&&!op->session.empty()&&!op->owner.empty()&&!op->lease.empty()&&op->session==state.session&&op->owner==state.owner){
+    const auto retained=proc::proc.session_display_owner();
+    if(retained.session_matches(state.session,state.app,state.owner)&&display_guard::released(op->lease,retained))restored_owner=retained;
+   }
+   const bool restored_scope=!restored_owner.empty();
+   if(!restored_scope&&(!close_order::same_scope(op->session,op->owner,op->lease,state.session,state.owner,display_guard::active_token)||!display_guard::token_valid(op->lease)||!display_guard::active_owner.session_matches(state.session,state.app,state.owner)))return {{"schemaVersion",2},{"errorCode","sessionChanged"}};
    for(const auto&identity:op->processes){auto checked=game_process::checked(identity,0);if(!checked)return {{"schemaVersion",2},{"errorCode","identityChanged"}};auto pin=std::make_shared<pinned_process>();pin->handle=checked;op->pinned.push_back(std::move(pin));}
    if(proc::managed_session.begin_owned_end(id,state.session,state.app,state.owner)!=end_result::started)return {{"schemaVersion",2},{"errorCode","busy"}};
-   op->display=display_guard::active_owner;op->generation=proc::managed_session.relationship_generation;
+   op->display=restored_scope?restored_owner:display_guard::active_owner;op->generation=proc::managed_session.relationship_generation;
+   if(restored_scope)op->restored.store(true);
   }
   op->value={{"schemaVersion",2},{"operationID",id},{"outcome","accepted"},{"state","accepted"},{"errorCode","none"},{"streamStopped",false},{"displayRestored",false}};
   json reply;{std::lock_guard lock(mutex);records[key]=op;queue.push_back(op);reply=op->value;}wake.notify_one();return reply;
