@@ -75,19 +75,18 @@ class close_service {
   struct effects {
    close_service&service;const std::shared_ptr<operation>&op;
    bool stop_streams(){
-    if(op->force){std::lock_guard lock(proc::managed_session.mutex);return luma::display_guard::active_token.empty()&&proc::managed_session.begin_detached_force(op->id,op->session,op->owner,op->generation);}
+    if(op->force){std::lock_guard lock(proc::managed_session.mutex);return (luma::display_guard::active_token.empty()||(luma::display_guard::active_token==op->lease&&luma::display_guard::active_owner==op->display))&&proc::managed_session.begin_detached_force(op->id,op->session,op->owner,op->generation);}
     if(!rtsp_stream::prepare_close(op->display))return false;
     rtsp_stream::terminate_sessions();{std::lock_guard lock(service.mutex);op->value["streamStopped"]=true;}return true;
    }
    bool restore_display(){
-    if(op->force)return true;
-    if(op->restored.load()){std::lock_guard lock(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();return op->display.session_matches(state.session,state.app,state.owner)&&display_guard::active_token.empty();}
-    std::shared_ptr<display_guard::release_ticket>ticket;
-    {std::lock_guard lock(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();if(!op->display.session_matches(state.session,state.app,state.owner)||display_guard::active_token!=op->lease)return false;ticket=display_guard::pending_release();(void)proc::proc.release_display(op->display);}
-    display_guard::await_release(ticket,6000);
-    {std::lock_guard lock(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();if(!op->display.session_matches(state.session,state.app,state.owner)||!ticket||ticket->token!=op->lease||ticket->owner!=op->display||!proc::proc.release_display(op->display))return false;}
-    op->restored.store(true);{std::lock_guard lock(service.mutex);op->value["displayRestored"]=true;}return true;
+    if(op->force)return op->restored.load();
+    {std::lock_guard lock(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();
+     if(!op->display.session_matches(state.session,state.app,state.owner)||display_guard::active_token!=op->lease)return false;
+     if(!proc::proc.release_display(op->display))return false;}
+    op->restored.store(true);{std::lock_guard status(service.mutex);op->value["displayRestored"]=true;}return true;
    }
+   void display_restore_pending(){display_guard::log("close display recovery pending; session closure continues session="+op->session+" lease="+op->lease);}
    bool detach(){if(op->force)return true;std::lock_guard lock(proc::managed_session.mutex);op->held=proc::proc.detach_closed_session(op->display);return bool(op->held);}
    bool request_close(){
     for(std::size_t i=0;i<op->processes.size();i++){
@@ -104,6 +103,7 @@ class close_service {
   } callbacks{*this,op};close_worker::run(callbacks);
  }
  void reconcile_locked(){
+  for(auto&entry:records){auto&op=entry.second;if(!op->restored.load()&&display_guard::released(op->lease,op->display)){op->restored.store(true);op->value["displayRestored"]=true;}}
   close_store::reconcile(records,terminal,terminal_order,[](const operation&op){std::vector<HANDLE>handles;for(const auto&pin:op.pinned)handles.push_back(pin->handle);return !handles.empty()&&game_process::wait_for_exit(handles,0)==game_process::exit_observation::stopped;});
  }
 
@@ -126,7 +126,7 @@ class close_service {
    if(existing!=records.end()){
     auto op=existing->second;
     if(action=="force"&&op->value["state"]=="needsForce"){
-     {std::lock_guard lifecycle(proc::managed_session.mutex);if(proc::managed_session.relationship_generation!=op->generation||!proc::managed_session.snapshot().session.empty()||!display_guard::active_token.empty())return {{"schemaVersion",2},{"errorCode","sessionChanged"}};}
+     {std::lock_guard lifecycle(proc::managed_session.mutex);if(proc::managed_session.relationship_generation!=op->generation||!proc::managed_session.snapshot().session.empty()||(!display_guard::active_token.empty()&&(display_guard::active_token!=op->lease||display_guard::active_owner!=op->display)))return {{"schemaVersion",2},{"errorCode","sessionChanged"}};}
      auto normalized=request;normalized["action"]="graceful";
      if(op->request_signature!=normalized.dump())return {{"schemaVersion",2},{"errorCode","operationChanged"}};
      // Explicit force retries only identities captured by this operation.

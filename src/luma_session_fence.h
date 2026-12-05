@@ -17,6 +17,10 @@ class session_fence {
   unsigned long long relationship_generation = 0;
   std::string close_operation,closing_session,closing_owner,recovery_session,recovery_owner;
   bool suppress_reaping()const{return closing||close_recovery_pending;}
+  bool can_reconcile_recovery(const luma::display_owner&owner)const{
+    return close_recovery_pending&&!closing&&owner.session==recovery_session&&owner.client==recovery_owner&&
+      (current.session.empty()||owner.session_matches(current.session,current.app,current.owner));
+  }
   end_result begin_owned_end(const std::string&op,const std::string&session,const std::string&app,const std::string&owner){
     std::lock_guard lock(mutex);auto result=begin_end(session,app,owner);if(result==end_result::started)close_operation=op;return result;
   }
@@ -27,7 +31,7 @@ class session_fence {
     std::lock_guard lock(mutex);if(recovery_session==session&&recovery_owner==owner){close_recovery_pending=false;recovery_session.clear();recovery_owner.clear();}
   }
   bool begin_detached_force(const std::string&op,const std::string&session,const std::string&owner,unsigned long long generation){
-    std::lock_guard lock(mutex);if(closing||preparing_display||close_recovery_pending||!current.session.empty()||!start_operation.empty()||generation!=relationship_generation||generation==~0ULL)return false;
+    std::lock_guard lock(mutex);if(closing||preparing_display||(close_recovery_pending&&(recovery_session!=session||recovery_owner!=owner))||!current.session.empty()||!start_operation.empty()||generation!=relationship_generation||generation==~0ULL)return false;
     closing=true;close_operation=op;closing_session=session;closing_owner=owner;return true;
   }
   bool preparing_display = false;

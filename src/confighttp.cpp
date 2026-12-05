@@ -705,9 +705,13 @@ namespace confighttp {
       const auto peers=rtsp_stream::get_all_session_uuids();
       std::unique_lock lock(proc::managed_session.mutex);
       auto state=proc::managed_session.snapshot();
+      const auto requested_lease=data.at("displayLeaseID").get<std::string>();
+      if(luma::display_guard::released_session(requested_lease,data.at("sessionID"),data.at("appUUID"),data.at("ownerClientID"))){
+        luma::display_guard::log("API display release outcome=released receipt=exact");send_response(response,{{"status",true},{"outcome","released"}});return;
+      }
       if(state.session!=data.at("sessionID").get<std::string>() || state.app!=data.at("appUUID").get<std::string>() ||
          state.owner.empty() || state.owner!=data.at("ownerClientID").get<std::string>()) {
-        send_response(response,{{"status",true},{"outcome","changed"}});return;
+        luma::display_guard::log("API display release outcome=changed");send_response(response,{{"status",true},{"outcome","changed"}});return;
       }
       auto expected=luma::display_guard::active_owner;
       const auto lease=data.at("displayLeaseID").get<std::string>();
@@ -719,7 +723,7 @@ namespace confighttp {
         send_response(response,{{"status",true},{"outcome",finished?"released":"changed"}});return;
       }
       if(!luma::display_guard::token_valid(lease)||lease!=luma::display_guard::active_token||!expected.session_matches(state.session,state.app,state.owner)){
-        luma::display_guard::log("ignored stale API display release");send_response(response,{{"status",true},{"outcome","changed"}});return;
+        luma::display_guard::log("ignored stale API display release");luma::display_guard::log("API display release outcome=changed");send_response(response,{{"status",true},{"outcome","changed"}});return;
       }
       // Never queue an unowned boolean for a future stream to consume. The
       // companion retries this exact lease briefly while RTSP disconnect drains.
@@ -728,14 +732,17 @@ namespace confighttp {
         if (!proc::proc.release_display(expected)) {
           auto ticket=luma::display_guard::pending_release();
           lock.unlock();luma::display_guard::await_release(ticket,6000);lock.lock();
+          if(luma::display_guard::released_session(lease,state.session,state.app,state.owner)){
+            luma::display_guard::log("API display release outcome=released receipt=concurrent");send_response(response,{{"status",true},{"outcome","released"}});return;
+          }
           auto current=proc::managed_session.snapshot();
           if(current.session!=state.session||current.app!=state.app||current.owner!=state.owner||
              proc::managed_session.preparing_display||proc::managed_session.closing||
              !ticket||ticket->token!=luma::display_guard::active_token||ticket->owner!=luma::display_guard::active_owner||!rtsp_stream::get_all_session_uuids().empty()){
-            send_response(response,{{"status",true},{"outcome","changed"}});return;
+            luma::display_guard::log("API display release outcome=changed");send_response(response,{{"status",true},{"outcome","changed"}});return;
           }
           if(!proc::proc.release_display(expected)){
-            send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
+            luma::display_guard::log("API display release outcome=displayRestoreFailed guardian=pending");send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
           }
         }
         proc::proc.finish_empty_desktop(expected);
@@ -768,19 +775,22 @@ namespace confighttp {
 #endif
           rtsp_stream::terminate_sessions();
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-          auto ticket=luma::display_guard::pending_release();
-          if(!proc::proc.release_display(ending_owner)){
-            luma::display_guard::await_release(ticket,6000);
-            if(!proc::proc.release_display(ending_owner)){outcome="displayRestoreFailed";break;}
-          }
+          // Request independent recovery, without making game/session closure
+          // conditional on the guardian acknowledgement.
+          const bool display_restored=proc::proc.release_display(ending_owner);
+          if(!display_restored)luma::display_guard::log("end session display recovery pending; closure continues");
 #endif
-          proc::managed_session.close_display_restored(session,owner);
           if (!force && !proc::proc.close_gracefully()) { outcome="needsForce"; break; }
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
           if(force&&!proc::proc.force_close_adopted_game()){outcome="needsForce";break;}
 #endif
           rtsp_stream::terminate_sessions();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+          auto held=proc::proc.detach_closed_session(ending_owner,force);
+          if(!held){outcome="changed";break;}
+#else
           proc::proc.terminate();
+#endif
 #if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
           display_device::revert_configuration();
 #endif
@@ -1812,9 +1822,17 @@ namespace confighttp {
     for(const std::string action:{"begin","state"})server.resource["^/api/luma/session/close/v2/"+action+"$"]["POST"]=[action](resp_https_t response,req_https_t request){
       if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
       try{const auto raw=request->content.string();if(raw.size()>4096)throw std::invalid_argument("Oversized close");const auto data=luma::stream_intent::unique_object(raw);
-        const std::set<std::string> expected=action=="begin"?std::set<std::string>{"schemaVersion","engineCertificateFingerprint","operationID","sessionID","gameUUID","expectedRevision","observationEpoch","displayLeaseID","action"}:std::set<std::string>{"schemaVersion","engineCertificateFingerprint","operationID"};
+        std::set<std::string> expected=action=="begin"?std::set<std::string>{"schemaVersion","engineCertificateFingerprint","operationID","sessionID","gameUUID","expectedRevision","observationEpoch","displayLeaseID","action"}:std::set<std::string>{"schemaVersion","engineCertificateFingerprint","operationID"};
+        if(data.contains("independentRestore")){if(!data.at("independentRestore").is_boolean())throw std::invalid_argument("Invalid restore mode");expected.insert("independentRestore");}
         if(!data.is_object()||data.size()!=expected.size()||data.at("schemaVersion")!=2)throw std::invalid_argument("Invalid close");for(const auto&key:expected)if(!data.contains(key))throw std::invalid_argument("Missing close field");
-        send_response(response,luma::lifecycle::service().action(data,action=="begin"));
+        auto result=luma::lifecycle::service().action(data,action=="begin");
+        // Old clients require both acknowledgements. New clients advertise the
+        // independent restore contract through existing product capabilities.
+        if(!data.value("independentRestore",false)&&result.contains("state")&&
+           (result["state"]=="stopped"||result["state"]=="needsForce")&&!result.value("displayRestored",false)){
+          result["state"]="executing";result["errorCode"]="none";
+        }
+        send_response(response,result);
       }catch(...){send_response(response,{{"schemaVersion",2},{"errorCode","invalid"}});}
     };
     server.resource["^/api/luma/input-readiness/v1$"]["GET"] = [](resp_https_t response,req_https_t request){

@@ -691,6 +691,14 @@ namespace proc {
 
   int proc_t::running() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(managed_session.can_reconcile_recovery(luma::display_guard::active_owner)){
+      if(!release_display(luma::display_guard::active_owner)&&luma::display_guard::recovery_failed()){
+        static ULONGLONG last_retry=0;const auto now=GetTickCount64();
+        if(now-last_retry>=15000){last_retry=now;luma::display_guard::retry_recovery();}
+      }
+    }
+#endif
     if(managed_session.preparing_display||managed_session.suppress_reaping())return _app_id;
 #ifndef _WIN32
     // On POSIX OSes, we must periodically wait for our children to avoid
@@ -1088,6 +1096,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     if(!luma::display_guard::finish(owner)) {
       BOOST_LOG(error)<<"Luma display restoration is pending in the independent guardian.";return false;
     }
+    managed_session.close_display_restored(owner.session,owner.client);
     this->virtual_display=false;
     if(_launch_session)_launch_session->virtual_display=false;
     this->display_name.clear();config::video.output_name=initial_display;
@@ -1263,9 +1272,11 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-  std::shared_ptr<void> proc_t::detach_closed_session(const luma::display_owner& owner){
+  std::shared_ptr<void> proc_t::detach_closed_session(const luma::display_owner& owner,bool force){
     std::lock_guard lock(managed_session.mutex);auto state=managed_session.snapshot();
-    if(!owner.session_matches(state.session,state.app,state.owner)||!_launch_session||_launch_session->display_owner!=owner||virtual_display)return {};
+    if(!owner.session_matches(state.session,state.app,state.owner)||!_launch_session||_launch_session->display_owner!=owner)return {};
+    const bool restored=luma::display_guard::active_token.empty();
+    if(!restored&&(!luma::display_guard::matches_owner(owner)||!luma::display_guard::release_pending()))return {};
     struct held_processes {
       boost::process::v1::child process;boost::process::v1::group group;
       ~held_processes(){if(process.valid())process.detach();if(group.valid())group.detach();}
@@ -1282,11 +1293,14 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     _process=boost::process::v1::child{};_process_group=boost::process::v1::group{};
     // Old prep undo commands have no PID/creation/exe fence; they are retired
     // rather than executed against a later game. Display restoration is owned
-    // and verified separately by the guardian before this point.
+    // separately by the guardian; a pending recovery does not retain a session.
     _app_prep_it=_app_prep_begin;_pipe.reset();_adopted_game.clear();_adopted_scope={};
-    placebo=false;_app_id=-1;_app_name.clear();_app={};_app_prep_begin=_app.prep_cmds.begin();_app_prep_it=_app_prep_begin;display_name.clear();initial_display.clear();mode_changed_display.clear();_launch_session.reset();allow_client_commands=false;
+    if(force){if(held->group.valid())held->group.terminate();else if(held->process.valid())held->process.terminate();}
+    virtual_display=false;
+    placebo=false;_app_id=-1;_app_name.clear();_app={};_app_prep_begin=_app.prep_cmds.begin();_app_prep_it=_app_prep_begin;display_name.clear();if(restored)initial_display.clear();mode_changed_display.clear();_launch_session.reset();allow_client_commands=false;
     if(_saved_input_config){config::input=*_saved_input_config;_saved_input_config.reset();}
-    managed_session.close_display_restored(owner.session,owner.client);managed_session.cleared();return held;
+    if(restored)managed_session.close_display_restored(owner.session,owner.client);
+    managed_session.cleared();return held;
   }
 
   bool proc_t::force_close_adopted_game(){

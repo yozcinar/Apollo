@@ -11,6 +11,9 @@
 #include <cwctype>
 #include <memory>
 #include <atomic>
+#include <map>
+#include <deque>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include "luma_display_guard_policy.h"
 #include "luma_display_recovery.h"
@@ -415,6 +418,22 @@ inline bool bind(const std::wstring&name,const GUID&guid){try{
  j["bound"]=true;j["ownedLow"]=found->targetInfo.adapterId.LowPart;j["ownedHigh"]=found->targetInfo.adapterId.HighPart;j["ownedTarget"]=found->targetInfo.id;
  j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));write(j);return true;
  }catch(...){return false;}}
+// Bounded, read-only receipts make exact release retries idempotent even when
+// the runtime observer reaps an empty Desktop while an API wait is unlocked.
+inline std::mutex release_receipts_mutex;
+inline std::map<std::string,luma::display_owner> release_receipts;
+inline std::deque<std::string> release_receipt_order;
+inline void remember_release(const std::string&token,const luma::display_owner&owner){
+ if(token.empty())return;std::lock_guard lock(release_receipts_mutex);
+ if(release_receipts.emplace(token,owner).second)release_receipt_order.push_back(token);
+ while(release_receipt_order.size()>32){release_receipts.erase(release_receipt_order.front());release_receipt_order.pop_front();}
+}
+inline bool released(const std::string&token,const luma::display_owner&owner){
+ std::lock_guard lock(release_receipts_mutex);auto it=release_receipts.find(token);return it!=release_receipts.end()&&it->second==owner;
+}
+inline bool released_session(const std::string&token,const std::string&session,const std::string&app,const std::string&client){
+ std::lock_guard lock(release_receipts_mutex);auto it=release_receipts.find(token);return it!=release_receipts.end()&&it->second.session_matches(session,app,client);
+}
 struct release_ticket {handle process;std::string token;luma::display_owner owner;};
 inline std::shared_ptr<release_ticket> pending_release(){
  auto result=std::make_shared<release_ticket>();result->token=active_token;result->owner=active_owner;
@@ -435,14 +454,14 @@ inline bool release_pending(){return !active_token.empty()&&((release_event.valu
 inline bool finish(const luma::display_owner&owner){
  if(!matches_owner(owner)){log("ignored stale release session="+owner.session+" stream="+owner.stream);return false;}
  if(active_token.empty())return true;
- if(!current(active_token)){if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return false;active_token.clear();return true;}
+ if(!current(active_token)){if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return false;remember_release(active_token,active_owner);active_token.clear();return true;}
  if(!release_event.value)return false;
  try{lease_gate gate(active_token);if(!gate.locked||!current(active_token))return false;if(WaitForSingleObject(release_event.value,0)!=WAIT_OBJECT_0){auto lease=read();remember_user_dpi(lease,query());}}catch(const std::exception&e){log(std::string("DPI preference readback unavailable: ")+e.what());}
  SetEvent(release_event.value);
  // Never block a lifecycle lock. API/preparation callers can wait outside it.
  if(!child.value||WaitForSingleObject(child.value,0)!=WAIT_OBJECT_0)return false;
  DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;
- active_token.clear();std::atomic_store(&heartbeat_state,std::shared_ptr<heartbeat_page>{});
+ remember_release(active_token,active_owner);active_token.clear();std::atomic_store(&heartbeat_state,std::shared_ptr<heartbeat_page>{});
  child.reset();ready_event.reset();release_event.reset();streaming_event.reset();disconnected_event.reset();return true;
 }
 inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}

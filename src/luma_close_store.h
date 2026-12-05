@@ -3,7 +3,7 @@ namespace luma::close_store {
 template<class Records,class Terminal,class Order,class Stopped>
 void reconcile(Records&records,Terminal&terminal,Order&order,Stopped stopped){
  for(auto&entry:records){auto&op=entry.second;
-  if((op->value["state"]=="needsForce"||op->value["state"]=="failed")&&op->value["displayRestored"]==true&&stopped(*op)){
+  if((op->value["state"]=="needsForce"||op->value["state"]=="failed")&&stopped(*op)){
    op->value["state"]="stopped";op->value["errorCode"]="none";op->held.reset();
   }
  }

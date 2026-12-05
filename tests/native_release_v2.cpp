@@ -68,6 +68,8 @@ int main(){
  for(int i=0;i<80;i++){auto op=std::make_shared<Stored>();op->value={{"state","needsForce"},{"displayRestored",true}};op->held=std::make_shared<int>(1);op->request_signature=std::to_string(i);records[std::to_string(i)]=op;
   op->alive=false;luma::close_store::reconcile(records,terminal,order,[](const auto&entry){return !entry.alive;});assert(records.size()<32);assert(!op->held);}
  assert(!terminal.empty()&&terminal.size()<=128&&order.size()<=128);
+ auto pending_display=std::make_shared<Stored>();pending_display->value={{"state","needsForce"},{"displayRestored",false}};pending_display->held=std::make_shared<int>(1);pending_display->alive=false;records["pending-display"]=pending_display;
+ luma::close_store::reconcile(records,terminal,order,[](const auto&entry){return !entry.alive;});assert(pending_display->value["state"]=="stopped"&&!pending_display->held);
  auto live=std::make_shared<Stored>();live->value={{"state","needsForce"},{"displayRestored",true}};live->held=std::make_shared<int>(1);records["live"]=live;
  luma::close_store::reconcile(records,terminal,order,[](const auto&entry){return !entry.alive;});assert(records.count("live")&&live->held);
  bool duplicate_rejected=false;try{luma::stream_intent::unique_object(R"({"schemaVersion":2,"schemaVersion":1})");}catch(...){duplicate_rejected=true;}assert(duplicate_rejected);
