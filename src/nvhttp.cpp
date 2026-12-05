@@ -1348,7 +1348,20 @@ namespace nvhttp {
         auto result=journal->complete_release(binding,preserved,[binding,preserved]()->std::shared_ptr<void>{
           return luma::display_guard::pin_completed_release(binding,true,preserved);
         });
-        if(result.state=="cancelled"&&result.cleanup=="verified")return;
+        if(result.state=="cancelled"&&result.cleanup=="verified"){
+          // Leave finished this row itself, so nothing else would free its start slot: every later Play would answer
+          // busy until the native restarts. Release exactly this scope under the lifecycle lock, never another start's.
+          const luma::start_intent::scope owner{binding.operation,binding.client,binding.session,binding.app,binding.stream};
+          std::unique_lock<std::recursive_mutex> lifecycle(proc::managed_session.mutex,std::defer_lock);
+          const auto lock_deadline=std::chrono::steady_clock::now()+5s;
+          while(!lifecycle.try_lock()){
+            if(std::chrono::steady_clock::now()>=lock_deadline){luma::display_guard::log("completed release slot unresolved code=lifecycleBusy operation="+binding.operation);return;}
+            std::this_thread::sleep_for(25ms);
+          }
+          proc::managed_session.start_effects.release_terminal(owner);
+          proc::managed_session.finish_start_operation(binding.operation);
+          return;
+        }
         if(result.error!="recoveryPending"){
           luma::display_guard::log("completed release unresolved code="+result.error+" operation="+binding.operation);return;
         }
@@ -1786,7 +1799,12 @@ namespace nvhttp {
       std::shared_ptr<rtsp_stream::launch_session_t> launch,std::string& error) {
     auto journal=managed_start_journal();
     if(!journal){error="nativeUnavailable";return false;}
-    if(!journal->required(cert->uuid)){if(journal->has_active()){error="busy";return false;}return true;} // untouched idle legacy client
+    // Name the branch that refused, so a "busy" in the field points at one cause instead of five.
+    const auto busy=[&](const char*branch,const std::string&holder){
+      BOOST_LOG(warning)<<"Luma start claim refused as busy: "<<branch<<(holder.empty()?std::string{}:" held by operation "+holder)<<" client="<<cert->uuid;
+      error="busy";return false;
+    };
+    if(!journal->required(cert->uuid)){if(journal->has_active())return busy("legacyStartActive","");return true;} // untouched idle legacy client
     const auto op=luma::start_intent::query_operation(get_arg(args,"uuid",""),args.count("uuid"));
     if(op.empty()){error="unsupported";return false;}
     auto intent=journal->intent(cert->uuid,op);auto prior=journal->query(cert->uuid,op);
@@ -1795,9 +1813,21 @@ namespace nvhttp {
     if(!intent||(!existing&&intent->kind!=kind&&!(kind=="resume"&&intent->kind=="play"))||intent->app_id!=app_id||prior.state!="accepted"||prior.cancellation_requested){error="operationChanged";return false;}
     std::unique_lock lifecycle(proc::managed_session.mutex);
     auto current=proc::managed_session.snapshot();
+    // Safety net: a slot whose own journal row already finished (a Leave that finished the row but could not free the
+    // slot) can never be entered again. Free it here rather than refuse every later Play until the native restarts.
+    if(const auto held=proc::managed_session.start_effects.held();held&&held->operation!=op){
+      const auto row=journal->query(held->client,held->operation);
+      if(row.state=="cancelled"&&(row.cleanup=="verified"||row.cleanup=="none")){
+        BOOST_LOG(warning)<<"Luma start claim freed a finished start slot operation="<<held->operation<<" state="<<row.state<<"/"<<row.cleanup;
+        proc::managed_session.start_effects.release_terminal(*held);
+        proc::managed_session.finish_start_operation(held->operation);
+      }
+    }
     const bool start_pending=proc::managed_session.start_pending();
-    if(proc::managed_session.closing||proc::managed_session.preparing_display||proc::managed_session.close_recovery_pending||
-       (start_pending&&(!existing||proc::managed_session.start_operation!=op))){error="busy";return false;}
+    if(proc::managed_session.closing)return busy("closing","");
+    if(proc::managed_session.preparing_display)return busy("preparingDisplay","");
+    if(proc::managed_session.close_recovery_pending)return busy("closeRecoveryPending","");
+    if(start_pending&&(!existing||proc::managed_session.start_operation!=op))return busy("startOperationPending",proc::managed_session.start_operation);
     if(existing&&!current.session.empty()){error="sessionChanged";return false;}
     if(!current.session.empty()&&(current.owner!=cert->uuid||current.app!=app_uuid)){error="sessionChanged";return false;}
     if(intent->kind=="resume"&&(luma::start_intent::lower_uuid(current.session)!=intent->expected_session||luma::start_intent::lower_uuid(current.app)!=intent->expected_app)){error="sessionChanged";return false;}
@@ -1814,7 +1844,10 @@ namespace nvhttp {
     }else{
       session=current.session.empty()?uuid_util::uuid_t::generate().string():current.session;
       launch->start_scope={op,cert->uuid,session,app_uuid,std::to_string(launch->id)};
-      if(!proc::managed_session.start_effects.reserve(launch->start_scope)){error="busy";return false;}
+      if(!proc::managed_session.start_effects.reserve(launch->start_scope)){
+        const auto held=proc::managed_session.start_effects.held();
+        return busy("effectSlotHeld",held?held->operation:std::string{});
+      }
       proc::managed_session.begin_start_operation(op);
     }
     launch->stream_options=intent->stream_options;

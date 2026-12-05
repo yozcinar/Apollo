@@ -321,6 +321,9 @@ public:
         (phase_ != phase::reserved && phase_ != phase::withdrawn)) return false;
     phase_ = phase::withdrawn; return true;
   }
+  // The scope that currently holds the slot, for diagnostics and the finished-row safety net. An exact existing
+  // transfer in flight is reported as no holder: its reconcile step owns that slot.
+  std::optional<scope> held() const { if (transfer_prior_ || phase_ == phase::empty || owner_.empty()) return std::nullopt; return owner_; }
   bool quiescent() const { return phase_ == phase::empty && owner_.empty(); }
   void release_terminal(const scope &owner) {
     if (!transfer_prior_ && same_scope(owner_, owner)) { owner_ = {}; phase_ = phase::empty; existing_only_ = false; existing_proof_.reset(); }
