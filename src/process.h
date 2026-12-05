@@ -139,6 +139,9 @@ namespace proc {
     std::string get_running_app_uuid();
     boost::process::v1::environment get_env();
     bool prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session, std::unique_lock<std::recursive_mutex>* outer_lock = nullptr);
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    bool release_managed_display();
+#endif
     bool release_display();
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     bool finish_empty_desktop();

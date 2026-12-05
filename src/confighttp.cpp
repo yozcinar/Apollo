@@ -663,7 +663,6 @@ namespace confighttp {
       }
       proc::managed_session.release_display=true;
       if(peers.empty()) {
-        ++proc::managed_session.display_epoch;
         if (!proc::proc.release_display()) {
           auto ticket=luma::display_guard::pending_release();
           lock.unlock();luma::display_guard::await_release(ticket,6000);lock.lock();

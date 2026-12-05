@@ -285,8 +285,9 @@ inline bool finish(){
  child.reset();ready_event.reset();release_event.reset();streaming_event.reset();disconnected_event.reset();return true;
 }
 inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}
+inline bool tests_allowed(){wchar_t allowed[8]{};return GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)==1&&allowed[0]==L'1';}
 inline int controlled_test(bool freeze=false){
- wchar_t allowed[8]{};if(GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)!=1||allowed[0]!=L'1')return 2;
+ if(!tests_allowed())return 2;
  if(!begin())return 2;
  handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));
  if(driver.value==INVALID_HANDLE_VALUE||!SUDOVDA::CheckProtocolCompatible(driver.value)){(void)finish();return 2;}
@@ -312,6 +313,6 @@ inline int controlled_test(bool freeze=false){
  }
  Sleep(1000);TerminateProcess(GetCurrentProcess(),74);return 74;
 }
-inline int smoke_test(){if(!begin())return 2;log("smoke parent termination; display was not changed "+active_token);TerminateProcess(GetCurrentProcess(),74);return 74;}
+inline int smoke_test(){if(!tests_allowed())return 2;if(!begin())return 2;log("smoke parent termination; display was not changed "+active_token);TerminateProcess(GetCurrentProcess(),74);return 74;}
 }
 #endif

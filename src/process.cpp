@@ -834,9 +834,9 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     return true;
   }
 
-  bool proc_t::release_display() {
-    std::lock_guard lifecycle_lock(managed_session.mutex);
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  bool proc_t::release_managed_display() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
     // Signal independent restoration even if the in-process driver cleanup
     // would fail. The guardian owns exact restoration and its virtual GUID.
     if(!luma::display_guard::finish()) {
@@ -847,7 +847,14 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
     this->display_name.clear();config::video.output_name=initial_display;
     display_device::reset_persistence();
     return true;
+  }
+#endif
+
+  bool proc_t::release_display() {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    return release_managed_display();
 #else
+    std::lock_guard lifecycle_lock(managed_session.mutex);
 #ifdef _WIN32
     if(this->virtual_display&&_launch_session){
       if(!VDISPLAY::removeVirtualDisplay(_launch_session->display_guid))return false;
@@ -873,7 +880,7 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
 #endif
   void proc_t::resume() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    ++managed_session.display_epoch; managed_session.release_display=false;
+    managed_session.release_display=false;
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 
     if (!_app.state_cmds.empty()) {
