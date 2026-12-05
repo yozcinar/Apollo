@@ -14,6 +14,7 @@
 
 // standard includes
 #include <optional>
+#include "luma_session_fence.h"
 #include <unordered_map>
 
 // lib includes
@@ -40,6 +41,7 @@
 #define TERMINATE_APP_UUID "E16CBE1B-295D-4632-9A76-EC4180C857D3"
 
 namespace proc {
+  extern luma::session_fence managed_session;
   using file_t = util::safe_ptr_v2<FILE, int, fclose>;
 
 #ifdef _WIN32

@@ -568,6 +568,44 @@ namespace confighttp {
    *
    * @api_examples{/api/apps| GET| null}
    */
+#ifdef LUMA_MANAGED_UI
+  void getLumaSession(resp_https_t response, req_https_t request) {
+    if(!authenticate(response,request)) return;
+    luma::session_snapshot state;
+    { std::lock_guard lock(proc::managed_session.mutex); (void)proc::proc.running(); state=proc::managed_session.snapshot(); }
+    auto peers=rtsp_stream::get_all_session_uuids();
+    send_response(response, {{"status",true},{"sessionID",state.session},{"appUUID",state.app},{"appID",state.app_id},
+      {"appName",state.name},{"ownerClientID",state.owner},{"connectedClients",peers}});
+  }
+  void endLumaSession(resp_https_t response, req_https_t request) {
+    if(!validateContentType(response,request,"application/json")||!authenticate(response,request)) return;
+    try {
+      auto data=nlohmann::json::parse(request->content.string());
+      if(data.size()!=3||!data.contains("sessionID")||!data.contains("appUUID")||!data.contains("ownerClientID")) throw std::runtime_error("Invalid scope");
+      const auto session=data.at("sessionID").get<std::string>(), app=data.at("appUUID").get<std::string>(), owner=data.at("ownerClientID").get<std::string>();
+      if(session.size()!=36||app.size()!=36||owner.size()!=36) throw std::runtime_error("Invalid identity");
+      auto result=proc::managed_session.begin_end(session,app,owner);
+      std::string outcome;
+      switch(result) {
+        case luma::end_result::inactive:outcome="inactive";break;
+        case luma::end_result::changed:outcome="changed";break;
+        case luma::end_result::wrong_owner:outcome="notOwner";break;
+        case luma::end_result::busy:outcome="busy";break;
+        case luma::end_result::started: {
+          auto finish=util::fail_guard([]{proc::managed_session.finish_end();});
+          // Closing prevents execute/refresh from substituting another process.
+          // Do not hold the mutex while joining stream threads (pause needs it).
+          rtsp_stream::terminate_sessions();
+          proc::proc.terminate();
+          display_device::revert_configuration();
+          outcome="ended";break;
+        }
+      }
+      send_response(response,{{"status",true},{"outcome",outcome}});
+    }catch(const std::exception &) {send_response(response,{{"status",false}});}
+  }
+#endif
+
   void getApps(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
       return;
@@ -1560,6 +1598,10 @@ namespace confighttp {
     server.resource["^/api/luma/pairing/cancel$"]["POST"] = [](resp_https_t response, req_https_t request) { managedPairingAction(response,request,true); };
 #endif
     server.resource["^/api/otp$"]["POST"] = getOTP;
+#ifdef LUMA_MANAGED_UI
+    server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
+    server.resource["^/api/luma/session/end$"]["POST"] = endLumaSession;
+#endif
     server.resource["^/api/apps$"]["GET"] = getApps;
     server.resource["^/api/apps$"]["POST"] = saveApp;
     server.resource["^/api/apps/reorder$"]["POST"] = reorderApps;

@@ -52,6 +52,7 @@ namespace proc {
   using namespace std::literals;
   namespace pt = boost::property_tree;
 
+  luma::session_fence managed_session;
   proc_t proc;
 
   int input_only_app_id = -1;
@@ -163,6 +164,9 @@ namespace proc {
   }
 
   void proc_t::launch_input_only() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    if(managed_session.closing) return;
+    managed_session.cleared();
     _app_id = input_only_app_id;
     _app_name = "Remote Input";
     _app.uuid = REMOTE_INPUT_UUID;
@@ -176,6 +180,8 @@ namespace proc {
   }
 
   int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    if(managed_session.closing) return 503;
     if (_app_id == input_only_app_id) {
       terminate(false, false);
       std::this_thread::sleep_for(1s);
@@ -188,6 +194,7 @@ namespace proc {
     _app_id = util::from_view(app.id);
     _app_name = app.name;
     _launch_session = launch_session;
+    managed_session.opened({uuid_util::uuid_t::generate().string(), app.uuid, app.id, app.name, launch_session->unique_id});
     allow_client_commands = app.allow_client_commands;
 
     uint32_t client_width = launch_session->width ? launch_session->width : 1920;
@@ -561,6 +568,7 @@ namespace proc {
   }
 
   int proc_t::running() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
 #ifndef _WIN32
     // On POSIX OSes, we must periodically wait for our children to avoid
     // them becoming zombies. This must be synchronized carefully with
@@ -602,6 +610,7 @@ namespace proc {
   }
 
   void proc_t::resume() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
 
     if (!_app.state_cmds.empty()) {
@@ -646,6 +655,7 @@ namespace proc {
   }
 
   void proc_t::pause() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
     if (!running()) {
       BOOST_LOG(info) << "Session already stopped, do not run pause commands.";
       return;
@@ -704,6 +714,8 @@ namespace proc {
   }
 
   void proc_t::terminate(bool immediate, bool needs_refresh) {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    managed_session.cleared();
     std::error_code ec;
     placebo = false;
 
@@ -1563,6 +1575,8 @@ namespace proc {
   }
 
   void refresh(const std::string &file_name, bool needs_terminate) {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    if(managed_session.closing) return;
     if (needs_terminate) {
       proc.terminate(false, false);
     }
