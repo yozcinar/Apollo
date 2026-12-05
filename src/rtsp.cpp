@@ -33,6 +33,10 @@ extern "C" {
 #include "sync.h"
 #include "video.h"
 #include "luma_stream_intent_v2.h"
+#include "luma_stream_drain.h"
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+#include "process.h"
+#endif
 
 namespace asio = boost::asio;
 
@@ -559,8 +563,10 @@ namespace rtsp_stream {
     }
     void clear(bool all = true) {
       std::vector<std::shared_ptr<stream::session_t>> drained;
-      {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return all||stream::session::state(*slot)==stream::session::state_e::STOPPING;});}
+      {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return all||stream::session::state(*slot)==stream::session::state_e::STOPPING;});if(!drained.empty())_drains.begin();}
+      bool joined=false;auto complete=util::fail_guard([&]{if(!drained.empty())_drains.finish(joined);});
       for(auto& session:drained){stream::session::stop(*session);stream::session::join(*session);}
+      joined=true;
     }
     bool cancel_start(const luma::start_intent::scope& owner) {
       auto completion=std::make_shared<std::promise<bool>>();auto done=completion->get_future();
@@ -568,10 +574,12 @@ namespace rtsp_stream {
         auto launch=launch_event.view(0s);
         if(launch&&luma::start_intent::same_scope(launch->start_scope,owner))session_clear(launch->id);
         std::vector<std::shared_ptr<stream::session_t>> drained;
-        {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return slot&&stream::session::start_scope_matches(*slot,owner);});}
+        {auto lock=_session_slots.lock();drained=luma::start_intent::transfer_owned(*_session_slots,[&](const auto& slot){return slot&&stream::session::start_scope_matches(*slot,owner);});if(!drained.empty())_drains.begin();}
+        bool joined=false;auto complete=util::fail_guard([&]{if(!drained.empty())_drains.finish(joined);});
         // Removing under the slot lock transfers join ownership exactly once.
         // Existing clear() uses the same transfer, so it cannot double-join.
         for(auto& session:drained){stream::session::stop(*session);stream::session::join(*session);}
+        joined=true;
         completion->set_value(true);
       });
       return done.wait_for(5s)==std::future_status::ready&&done.get();
@@ -643,10 +651,14 @@ namespace rtsp_stream {
       return uuids;
     }
 
+    bool active_or_draining(){auto slots=_session_slots.lock();return !_session_slots->empty()||_drains.pending();}
+    bool await_drained(){return _drains.await(std::chrono::seconds(5));}
+
   private:
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
+    luma::stream_drains _drains;
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
@@ -683,6 +695,8 @@ namespace rtsp_stream {
   }
 
   bool prepare_close(const luma::display_owner&owner){return server.prepare_close(owner);}
+  bool active_or_draining(){return server.active_or_draining();}
+  bool await_drained(){return server.await_drained();}
 
   void terminate_sessions() {
     server.clear(true);
@@ -1176,20 +1190,37 @@ namespace rtsp_stream {
       return;
     }
 
-#ifdef LUMA_MANAGED_UI
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    // Fence admission, definitive start and slot publication as one unit.
+    // A cleanup can own only fully started slots, never a STARTING slot.
+    std::unique_lock lifecycle(proc::managed_session.mutex);
+    if(!proc::managed_session.stream_admissible(session.display_owner)||
+       (!session.display_owner.empty()&&!proc::proc.owns_session_display(session.display_owner))||
+       !nvhttp::managed_start_allowed(session.start_scope,session.unique_id)){
+      respond(sock,session,&option,409,"Conflict",req->sequenceNumber,{});return;
+    }
+#elif defined(LUMA_MANAGED_UI)
     if(!nvhttp::managed_start_allowed(session.start_scope,session.unique_id)){respond(sock,session,&option,409,"Conflict",req->sequenceNumber,{});return;}
 #endif
     auto stream_session = stream::session::alloc(config, session);
+#if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
     server->insert(stream_session);
+#endif
 
     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
+#if !defined(_WIN32) || !defined(LUMA_MANAGED_UI)
       server->remove(stream_session);
+#endif
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }
 
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    server->insert(stream_session);
+    lifecycle.unlock();
+#endif
 #ifdef LUMA_MANAGED_UI
     if(!nvhttp::mark_start_streaming(session.start_scope)){respond(sock,session,&option,409,"Conflict",req->sequenceNumber,{});return;}
 #endif

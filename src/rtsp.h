@@ -94,6 +94,8 @@ namespace rtsp_stream {
    */
   void terminate_sessions();
   bool prepare_close(const luma::display_owner& owner);
+  bool active_or_draining();
+  bool await_drained();
 
   /**
    * @brief Runs the RTSP server loop.

@@ -2166,6 +2166,8 @@ namespace stream {
     int start(session_t &session, const std::string &addr_string) {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
       std::lock_guard lifecycle_lock(proc::managed_session.mutex);
+      if(!proc::managed_session.stream_admissible(session.display_owner)||
+         (!session.display_owner.empty()&&!proc::proc.owns_session_display(session.display_owner)))return -1;
       if(!nvhttp::managed_start_allowed(session.start_scope,session.device_uuid))return -1;
 #endif
       session.input = input::alloc(session.mail);

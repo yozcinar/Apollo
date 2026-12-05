@@ -39,6 +39,13 @@ class session_fence {
   void opened(session_snapshot value) { std::lock_guard lock(mutex); if((current.session!=value.session||current.owner!=value.owner)&&relationship_generation!=~0ULL)++relationship_generation;current = std::move(value); }
   void cleared() { std::lock_guard lock(mutex); current = {}; }
   session_snapshot snapshot() { std::lock_guard lock(mutex); return current; }
+  bool stream_admissible(const luma::display_owner&owner){
+    std::lock_guard lock(mutex);
+    if(closing||preparing_display||close_recovery_pending)return false;
+    // Legacy input-only has no managed display owner. A retired owned handshake
+    // always keeps its captured owner and can never become this empty case.
+    return owner.empty()?current.session.empty():owner.session_matches(current.session,current.app,current.owner);
+  }
   end_result begin_end(const std::string &session, const std::string &app, const std::string &owner) {
     std::lock_guard lock(mutex);
     if (closing || preparing_display || !start_operation.empty()) return end_result::busy;

@@ -451,6 +451,21 @@ inline void await_release(const std::shared_ptr<release_ticket>&ticket,DWORD tim
  while(!ticket->token.empty()&&current(ticket->token)&&GetTickCount64()<deadline)Sleep(25);
 }
 inline bool release_pending(){return !active_token.empty()&&((release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)||(!current(active_token)&&child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT));}
+// Exact optional DPI capture for leave. Caller holds no lifecycle/RTSP lock.
+inline void capture_release_preferences(const std::string&token,const luma::display_owner&owner){
+ try{lease_gate gate(token);if(!gate.locked||!current(token))return;auto lease=read();
+  if(lease.value("sessionID",std::string{})!=owner.session||lease.value("appUUID",std::string{})!=owner.app||lease.value("clientID",std::string{})!=owner.client||lease.value("streamID",std::string{})!=owner.stream)return;
+  // Use the immutable lease's own handle, never a mutable runtime handle while
+  // unlocked. The gate also excludes guardian restoration during readback.
+  handle release(OpenEventW(SYNCHRONIZE,FALSE,event_name(token,L"-release").c_str()));
+  if(!release.value||WaitForSingleObject(release.value,0)!=WAIT_TIMEOUT)return;
+  remember_user_dpi(lease,query());
+ }catch(const std::exception&e){log(std::string("Leave DPI readback unavailable: ")+e.what());}
+}
+// Caller revalidates the lifecycle fence. No waits, topology query or file I/O.
+inline bool signal_release(const std::string&token,const luma::display_owner&owner){
+ return token==active_token&&matches_owner(owner)&&release_event.value&&SetEvent(release_event.value)!=0;
+}
 inline bool finish(const luma::display_owner&owner){
  if(!matches_owner(owner)){log("ignored stale release session="+owner.session+" stream="+owner.stream);return false;}
  if(active_token.empty())return true;

@@ -29,6 +29,7 @@
 #include "luma_session_lifecycle_v2.h"
 #include "input.h"
 #include "luma_stream_intent_v2.h"
+#include "luma_session_leave_v2.h"
 #include "confighttp.h"
 #include "crypto.h"
 #include "display_device.h"
@@ -1818,6 +1819,12 @@ namespace confighttp {
       if(!authenticate(response,request))return;
       try{const auto arguments=request->parse_query_string();const auto found=arguments.find("engineCertificateFingerprint");if(found==arguments.end())throw std::invalid_argument("Missing fingerprint");send_response(response,luma::lifecycle::snapshot_json(found->second));}
       catch(...){send_response(response,{{"schemaVersion",2},{"valid",false},{"errorCode","invalid"}});}
+    };
+    server.resource["^/api/luma/session/leave/v2$"]["POST"] = [](resp_https_t response,req_https_t request){
+      if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
+      try{const auto raw=request->content.string();if(raw.size()>4096)throw std::invalid_argument("Oversized leave");
+        send_response(response,luma::leave_v2::action(raw));
+      }catch(...){send_response(response,{{"schemaVersion",2},{"errorCode","invalid"}});}
     };
     for(const std::string action:{"begin","state"})server.resource["^/api/luma/session/close/v2/"+action+"$"]["POST"]=[action](resp_https_t response,req_https_t request){
       if(!validateContentType(response,request,"application/json")||!authenticate(response,request))return;
