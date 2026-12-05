@@ -666,6 +666,9 @@ std::wstring createVirtualDisplay(
 		return std::wstring();
 	}
 
+#ifdef LUMA_MANAGED_UI
+ auto allocation=luma::display_guard::permit_allocation(guid);if(!allocation)return {};
+#endif
 	VIRTUAL_DISPLAY_ADD_OUT output;
 	if (!AddVirtualDisplay(SUDOVDA_DRIVER_HANDLE, width, height, fps, guid, s_client_name, s_client_uid, output)) {
 		printf("[SUDOVDA] Failed to add virtual display.\n");

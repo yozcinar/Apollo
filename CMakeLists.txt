@@ -69,5 +69,5 @@ include(${CMAKE_SOURCE_DIR}/cmake/LumaProductRelease.cmake)
 include(${CMAKE_MODULE_PATH}/packaging/common.cmake)
 
 if(WIN32)
-  target_link_libraries(sunshine winhttp bcrypt)
+  target_link_libraries(sunshine winhttp bcrypt advapi32 shell32)
 endif()

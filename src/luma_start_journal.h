@@ -406,6 +406,21 @@ class journal {
   }
 
 public:
+  enum class cold_observation { empty, terminal, blocked, unknown };
+  // Decode only; unlike load(), this never normalizes or persists a journal.
+  // Callers must hold the existing exclusive journal-file lock until consumption.
+  static cold_observation inspect_cold(const std::string &bytes) {
+    if (bytes.empty()) return cold_observation::empty;
+    table rows;
+    if (!decode(bytes, rows)) return cold_observation::unknown;
+    bool any = false;
+    for (const auto &client : rows)
+      for (const auto &entry : client.second.records) {
+        any = true;
+        if (unresolved(entry) || entry.value.state == "streaming") return cold_observation::blocked;
+      }
+    return any ? cold_observation::terminal : cold_observation::empty;
+  }
   journal(std::string boot, std::function<bool(const std::string &)> persist)
       : boot_(lower_uuid(std::move(boot))), persist_(std::move(persist)), writer_([this] {
           for (;;) {
