@@ -592,7 +592,9 @@ namespace confighttp {
       proc::managed_session.release_display=true;
       if(peers.empty()) {
         ++proc::managed_session.display_epoch;
-        display_device::revert_configuration();
+        if (!proc::proc.release_display()) {
+          send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
+        }
       }
       send_response(response,{{"status",true},{"outcome","released"}});
     }catch(const std::exception &) {send_response(response,{{"status",false}});}

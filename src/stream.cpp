@@ -2080,7 +2080,7 @@ namespace stream {
           auto restore=[state,epoch]() {
             std::lock_guard lock(proc::managed_session.mutex);
             if(proc::managed_session.display_epoch!=epoch || proc::managed_session.snapshot().session!=state.session) return;
-            display_device::revert_configuration();
+            proc::proc.release_display();
           };
           if(release) restore();
           else task_pool.pushDelayed(restore,60s);

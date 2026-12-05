@@ -138,6 +138,8 @@ namespace proc {
     std::string get_last_run_app_name();
     std::string get_running_app_uuid();
     boost::process::v1::environment get_env();
+    bool prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
+    bool release_display();
     void resume();
     void pause();
     bool close_gracefully();

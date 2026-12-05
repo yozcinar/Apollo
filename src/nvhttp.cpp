@@ -1395,8 +1395,18 @@ namespace nvhttp {
           launch_session->input_only = true;
         }
 
+#ifdef LUMA_MANAGED_UI
+        if (no_active_sessions) {
+          if (!proc::proc.prepare_display(launch_session)) {
+            tree.put("root.resume", 0);
+            tree.put("root.<xmlattr>.status_code", 503);
+            tree.put("root.<xmlattr>.status_message", "The streaming display could not be prepared.");
+            return;
+          }
+#else
         if (no_active_sessions && !proc::proc.virtual_display) {
           display_device::configure_display(config::video, *launch_session);
+#endif
           if (video::probe_encoders()) {
             tree.put("root.resume", 0);
             tree.put("root.<xmlattr>.status_code", 503);
@@ -1512,11 +1522,21 @@ namespace nvhttp {
       launch_session->input_only = true;
     }
 
+#ifdef LUMA_MANAGED_UI
+    if (no_active_sessions) {
+      if (!proc::proc.prepare_display(launch_session)) {
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "The streaming display could not be prepared.");
+        return;
+      }
+#else
     if (no_active_sessions && !proc::proc.virtual_display) {
       // We want to prepare display only if there are no active sessions
       // and the current session isn't virtual display at the moment.
       // This should be done before probing encoders as it could change the active displays.
       display_device::configure_display(config::video, *launch_session);
+#endif
 
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed

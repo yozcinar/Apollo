@@ -240,6 +240,13 @@ namespace proc {
       }
     }
 
+#ifdef LUMA_MANAGED_UI
+    if (!prepare_display(launch_session)) {
+      release_display();
+      managed_session.cleared();
+      return 503;
+    }
+#else
 #ifdef _WIN32
     if (
       config::video.headless_mode        // Headless mode
@@ -352,6 +359,8 @@ namespace proc {
 #else
 
     display_device::configure_display(config::video, *launch_session);
+
+#endif
 
 #endif
 
@@ -607,6 +616,170 @@ namespace proc {
     }
 
     return 0;
+  }
+
+  bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    ++managed_session.display_epoch;
+    managed_session.release_display = false;
+    const auto render_width = launch_session->width ? launch_session->width : 1920;
+    const auto render_height = launch_session->height ? launch_session->height : 1080;
+#ifdef _WIN32
+    if (this->virtual_display && _launch_session) {
+      launch_session->display_guid = _launch_session->display_guid;
+      launch_session->virtual_display = true;
+      const int fps = launch_session->fps < 1000 ? launch_session->fps * 1000 : launch_session->fps;
+      if (VDISPLAY::changeDisplaySettings(platf::from_utf8(this->display_name).c_str(), render_width, render_height, fps) != ERROR_SUCCESS) return false;
+      config::video.output_name = display_device::map_display_name(this->display_name);
+      display_device::configure_display(config::video, *launch_session);
+      display_device::reset_persistence();
+      _launch_session = launch_session;
+      return true;
+    }
+#endif
+#ifdef _WIN32
+    if (
+      config::video.headless_mode        // Headless mode
+      || launch_session->virtual_display // User requested virtual display
+      || _app.virtual_display            // App is configured to use virtual display
+      || !video::allow_encoder_probing() // No active display presents
+    ) {
+      if (vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK) {
+        // Try init driver again
+        initVDisplayDriver();
+      }
+
+      if (vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK) {
+        // Try set the render adapter matching the capture adapter if user has specified one
+        if (!config::video.adapter_name.empty()) {
+          VDISPLAY::setRenderAdapterByName(platf::from_utf8(config::video.adapter_name));
+        }
+
+        std::string device_name;
+        std::string device_uuid_str;
+        uuid_util::uuid_t device_uuid;
+
+        if (_app.use_app_identity) {
+          device_name = _app.name;
+          if (_app.per_client_app_identity) {
+            device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
+            auto app_uuid = uuid_util::uuid_t::parse(_app.uuid);
+
+            // Use XOR to mix the two UUIDs
+            device_uuid.b64[0] ^= app_uuid.b64[0];
+            device_uuid.b64[1] ^= app_uuid.b64[1];
+
+            device_uuid_str = device_uuid.string();
+          } else {
+            device_uuid_str = _app.uuid;
+            device_uuid = uuid_util::uuid_t::parse(_app.uuid);
+          }
+        } else {
+          device_name = launch_session->device_name;
+          device_uuid_str = launch_session->unique_id;
+          device_uuid = uuid_util::uuid_t::parse(launch_session->unique_id);
+        }
+
+        memcpy(&launch_session->display_guid, &device_uuid, sizeof(GUID));
+
+        int target_fps = launch_session->fps ? launch_session->fps : 60000;
+
+        if (target_fps < 1000) {
+          target_fps *= 1000;
+        }
+
+        if (config::video.double_refreshrate) {
+          target_fps *= 2;
+        }
+
+        std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
+          device_uuid_str.c_str(),
+          device_name.c_str(),
+          render_width,
+          render_height,
+          target_fps,
+          launch_session->display_guid
+        );
+
+        // No matter we get the display name or not, the virtual display might still be created.
+        // We need to track it properly to remove the display when the session terminates.
+        launch_session->virtual_display = true;
+
+        if (!vdisplayName.empty()) {
+          BOOST_LOG(info) << "Virtual Display created at " << vdisplayName;
+
+          // Don't change display settings when no params are given
+          if (launch_session->width && launch_session->height && launch_session->fps) {
+            // Apply display settings
+            VDISPLAY::changeDisplaySettings(vdisplayName.c_str(), render_width, render_height, target_fps);
+          }
+
+          // Check the ISOLATED DISPLAY configuration setting and rearrange the displays
+          if (config::video.isolated_virtual_display_option == true) {
+            // Apply the isolated display settings
+            VDISPLAY::changeDisplaySettings2(vdisplayName.c_str(), render_width, render_height, target_fps, true);
+          }
+
+          // Set virtual_display to true when everything went fine
+          this->virtual_display = true;
+          this->display_name = platf::to_utf8(vdisplayName);
+
+          // When using virtual display, we don't care which display user configured to use.
+          // So we always set output_name to the newly created virtual display as a workaround for
+          // empty name when probing graphics cards.
+
+          config::video.output_name = display_device::map_display_name(this->display_name);
+        } else {
+          BOOST_LOG(warning) << "Virtual Display creation failed, or cannot get created display name in time!";
+        }
+      } else {
+        // Driver isn't working so we don't need to track virtual display.
+        launch_session->virtual_display = false;
+      }
+    }
+
+    display_device::configure_display(config::video, *launch_session);
+
+    // We should not preserve display state when using virtual display.
+    // It is already handled by Windows properly.
+    if (this->virtual_display) {
+      display_device::reset_persistence();
+    }
+
+#else
+
+    display_device::configure_display(config::video, *launch_session);
+
+#endif
+
+    _launch_session = launch_session;
+#ifdef _WIN32
+    if (config::video.headless_mode || _app.virtual_display || launch_session->virtual_display) {
+      if (!this->virtual_display) {
+        BOOST_LOG(error) << "Luma virtual display could not be prepared; physical desktop capture was not started.";
+        return false;
+      }
+    }
+#endif
+    return true;
+  }
+
+  bool proc_t::release_display() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+#ifdef _WIN32
+    if (this->virtual_display && _launch_session) {
+      if (!VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
+        BOOST_LOG(error) << "Luma virtual display could not be released.";
+        return false;
+      }
+      this->virtual_display = false;
+      _launch_session->virtual_display = false;
+      this->display_name.clear();
+      config::video.output_name = initial_display;
+    }
+#endif
+    display_device::revert_configuration();
+    return true;
   }
 
   void proc_t::resume() {
