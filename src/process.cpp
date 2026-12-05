@@ -616,6 +616,18 @@ namespace proc {
 
     if (placebo) {
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+      if(!managed_session.closing&&_launch_session&&
+         luma::guard_policy::empty_desktop(_app.name,placebo,!_app.cmd.empty(),bool(_process),bool(_process_group),!_app.detached.empty())&&
+         rtsp_stream::get_all_session_uuids().empty()&&!luma::display_guard::owns_current_lease()){
+        const auto expected=_launch_session->display_owner;
+        // Preserve the unexpected-disconnect grace while a lease is current.
+        // Once the guardian has finished, reconcile the orphan in the Host,
+        // regardless of whether the Mac survived to send its release request.
+        if((luma::display_guard::active_token.empty()||release_display(expected))&&finish_empty_desktop(expected)){
+          luma::display_guard::log("reaped restored idle Desktop session="+expected.session+" stream="+expected.stream);
+          return 0;
+        }
+      }
       if(!_adopted_game.empty()&&!std::any_of(_adopted_game.begin(),_adopted_game.end(),luma::game_process::alive)){terminate();return 0;}
 #endif
       return _app_id;
@@ -1302,7 +1314,9 @@ BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display 
   }
 
   std::string proc_t::get_running_app_uuid() {
-    return _app.uuid;
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    // Library refresh must not treat a stale cached UUID as an active app.
+    return running()>0?_app.uuid:std::string{};
   }
 
   boost::process::environment proc_t::get_env() {
