@@ -64,3 +64,7 @@ include(${CMAKE_MODULE_PATH}/targets/common.cmake)
 
 # packaging
 include(${CMAKE_MODULE_PATH}/packaging/common.cmake)
+
+if(WIN32)
+  target_link_libraries(sunshine winhttp bcrypt)
+endif()

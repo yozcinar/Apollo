@@ -22,6 +22,7 @@
 #include "upnp.h"
 #include "uuid.h"
 #include "video.h"
+#include "luma_display_guard.h"
 
 #ifdef _WIN32
   #include "platform/windows/misc.h"
@@ -97,6 +98,14 @@ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
 #endif
 
 int main(int argc, char *argv[]) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  // A separate process enters before any capture/encoder/stream initialization.
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if(argc==3 && std::string_view(argv[1])=="--luma-display-guard")return luma::display_guard::guardian(argv[2]);
+  if(argc==2 && std::string_view(argv[1])=="--luma-display-recover-stale")return luma::display_guard::recover_stale();
+  if(argc==2 && std::string_view(argv[1])=="--luma-display-guardian-smoke")return luma::display_guard::smoke_test();
+  if(argc==2 && std::string_view(argv[1])=="--luma-display-guardian-controlled-test")return luma::display_guard::controlled_test();
+#endif
   lifetime::argv = argv;
 
   task_pool_util::TaskPool::task_id_t force_shutdown = nullptr;

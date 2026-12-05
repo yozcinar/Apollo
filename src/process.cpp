@@ -36,6 +36,7 @@
 #include "utility.h"
 #include "video.h"
 #include "uuid.h"
+#include "luma_display_guard.h"
 
 #ifdef _WIN32
   // from_utf8() string conversion function
@@ -622,6 +623,12 @@ namespace proc {
     std::lock_guard lifecycle_lock(managed_session.mutex);
     ++managed_session.display_epoch;
     managed_session.release_display = false;
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if (!luma::display_guard::begin()) {
+      BOOST_LOG(error) << "Luma display guardian could not arm. Display preparation stopped before changing topology.";
+      return false;
+    }
+#endif
     const auto render_width = launch_session->width ? launch_session->width : 1920;
     const auto render_height = launch_session->height ? launch_session->height : 1080;
 #ifdef _WIN32
@@ -701,6 +708,15 @@ namespace proc {
           launch_session->display_guid
         );
 
+#ifdef LUMA_MANAGED_UI
+        if (!vdisplayName.empty() && !luma::display_guard::bind(vdisplayName, launch_session->display_guid)) {
+          (void)VDISPLAY::removeVirtualDisplay(launch_session->display_guid);
+          (void)luma::display_guard::finish();
+          BOOST_LOG(error) << "Luma virtual display ownership could not be recorded; topology was not changed.";
+          return false;
+        }
+#endif
+
         // No matter we get the display name or not, the virtual display might still be created.
         // We need to track it properly to remove the display when the session terminates.
         launch_session->virtual_display = true;
@@ -779,6 +795,12 @@ namespace proc {
     }
 #endif
     display_device::revert_configuration();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if (!luma::display_guard::finish()) {
+      BOOST_LOG(error) << "Luma display restoration is pending in the independent guardian.";
+      return false;
+    }
+#endif
     return true;
   }
 
@@ -999,6 +1021,9 @@ namespace proc {
     display_name.clear();
     initial_display.clear();
     mode_changed_display.clear();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    (void)luma::display_guard::finish();
+#endif
     _launch_session.reset();
     virtual_display = false;
     allow_client_commands = false;

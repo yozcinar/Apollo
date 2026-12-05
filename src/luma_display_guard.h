@@ -1,0 +1,158 @@
+#pragma once
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+#include <windows.h>
+#include <bcrypt.h>
+#include <winhttp.h>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <nlohmann/json.hpp>
+#include "luma_display_guard_policy.h"
+#include "platform/windows/virtual_display.h"
+
+namespace luma::display_guard {
+namespace fs=std::filesystem;
+using json=nlohmann::json;
+struct handle {
+ HANDLE value=nullptr;
+ handle()=default;explicit handle(HANDLE h):value(h){}
+ ~handle(){if(value&&value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+ handle(const handle&)=delete;handle&operator=(const handle&)=delete;
+ void reset(HANDLE h=nullptr){if(value&&value!=INVALID_HANDLE_VALUE)CloseHandle(value);value=h;}
+};
+inline fs::path root(){wchar_t name[32768]{};auto n=GetModuleFileNameW(nullptr,name,32768);if(!n||n>=32768)throw std::runtime_error("Module path unavailable");return fs::path(name).parent_path();}
+inline fs::path file(){return root()/L"config"/L"display-lease.json";}
+inline void log(const std::string &message){try{
+ fs::create_directories(root()/L"config");handle out(CreateFileW((root()/L"config"/L"display-guardian.log").c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+ if(out.value==INVALID_HANDLE_VALUE)return;auto line=std::to_string(GetTickCount64())+" "+message+"\n";DWORD written=0;WriteFile(out.value,line.data(),(DWORD)line.size(),&written,nullptr);
+ }catch(...) {}}
+inline unsigned long long creation(HANDLE process){FILETIME start,end,kernel,user;if(!GetProcessTimes(process,&start,&end,&kernel,&user))return 0;ULARGE_INTEGER i;i.LowPart=start.dwLowDateTime;i.HighPart=start.dwHighDateTime;return i.QuadPart;}
+inline bool token_valid(const std::string&s){return s.size()==32&&std::all_of(s.begin(),s.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});}
+inline std::wstring event_name(const std::string&t,const wchar_t*suffix){return L"Local\\Luma-Test-Display-"+std::wstring(t.begin(),t.end())+suffix;}
+inline std::string new_token(){GUID g;if(BCryptGenRandom(nullptr,(PUCHAR)&g,sizeof(g),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0)throw std::runtime_error("Lease identity unavailable");const char* hex="0123456789abcdef";std::string s;for(auto c:std::vector<unsigned char>((unsigned char*)&g,(unsigned char*)&g+sizeof(g))){s+=hex[c>>4];s+=hex[c&15];}return s;}
+template<class T> inline std::vector<unsigned char> bytes(const std::vector<T>&v){auto p=reinterpret_cast<const unsigned char*>(v.data());return v.empty()?std::vector<unsigned char>{}:std::vector<unsigned char>(p,p+v.size()*sizeof(T));}
+template<class T> inline std::vector<T> unpack(const json&j){auto v=j.get<std::vector<unsigned char>>();if(v.size()%sizeof(T)||v.size()/sizeof(T)>128)throw std::runtime_error("Invalid display snapshot");std::vector<T> result(v.size()/sizeof(T));if(!v.empty())memcpy(result.data(),v.data(),v.size());return result;}
+struct topology{std::vector<DISPLAYCONFIG_PATH_INFO> paths;std::vector<DISPLAYCONFIG_MODE_INFO> modes;};
+inline topology query(){for(int n=0;n<5;n++){UINT32 paths=0,modes=0;auto code=GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&paths,&modes);if(code)throw std::runtime_error("Display query unavailable");if(paths>128||modes>128)throw std::runtime_error("Too many displays");topology t;t.paths.resize(paths);t.modes.resize(modes);code=QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&paths,t.paths.data(),&modes,t.modes.data(),nullptr);if(code==ERROR_INSUFFICIENT_BUFFER)continue;if(code)throw std::runtime_error("Display query failed");t.paths.resize(paths);t.modes.resize(modes);return t;}throw std::runtime_error("Display query changed repeatedly");}
+inline std::wstring source_name(const DISPLAYCONFIG_PATH_INFO&p){DISPLAYCONFIG_SOURCE_DEVICE_NAME n{};n.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;n.header.size=sizeof(n);n.header.adapterId=p.sourceInfo.adapterId;n.header.id=p.sourceInfo.id;if(DisplayConfigGetDeviceInfo(&n.header))throw std::runtime_error("Display identity unavailable");return n.viewGdiDeviceName;}
+inline bool virtual_source(const DISPLAYCONFIG_PATH_INFO&p){auto name=source_name(p);DISPLAY_DEVICEW d{};d.cb=sizeof(d);for(DWORD i=0;EnumDisplayDevicesW(nullptr,i,&d,0);i++){if(name==d.DeviceName){std::wstring label=d.DeviceString;return label.find(L"Virtual")!=std::wstring::npos||label.find(L"SudoMaker")!=std::wstring::npos||(d.StateFlags&DISPLAY_DEVICE_MIRRORING_DRIVER);}d={};d.cb=sizeof(d);}throw std::runtime_error("Display adapter unavailable");}
+inline bool same_target(const DISPLAYCONFIG_PATH_INFO&a,const DISPLAYCONFIG_PATH_INFO&b){return a.targetInfo.adapterId.LowPart==b.targetInfo.adapterId.LowPart&&a.targetInfo.adapterId.HighPart==b.targetInfo.adapterId.HighPart&&a.targetInfo.id==b.targetInfo.id;}
+inline bool owned(const DISPLAYCONFIG_PATH_INFO&p,const json&lease){return lease.value("bound",false)&&p.targetInfo.adapterId.LowPart==lease.at("ownedLow").get<DWORD>()&&p.targetInfo.adapterId.HighPart==lease.at("ownedHigh").get<LONG>()&&p.targetInfo.id==lease.at("ownedTarget").get<UINT32>();}
+inline bool matches(const topology&a,const topology&b){if(a.paths.size()!=b.paths.size())return false;for(const auto&p:a.paths){auto found=std::find_if(b.paths.begin(),b.paths.end(),[&](const auto&q){return same_target(p,q);});if(found==b.paths.end())return false;auto x=p.sourceInfo.modeInfoIdx,y=found->sourceInfo.modeInfoIdx;if(x>=a.modes.size()||y>=b.modes.size())return false;const auto&u=a.modes[x].sourceMode;const auto&v=b.modes[y].sourceMode;if(u.width!=v.width||u.height!=v.height||u.position.x!=v.position.x||u.position.y!=v.position.y)return false;const auto&r=p.targetInfo.refreshRate;const auto&s=found->targetInfo.refreshRate;if((unsigned long long)r.Numerator*s.Denominator!=(unsigned long long)s.Numerator*r.Denominator)return false;}return true;}
+inline json read(){std::ifstream input(file(),std::ios::binary);if(!input)throw std::runtime_error("No display lease");auto size=fs::file_size(file());if(size>262144)throw std::runtime_error("Oversized display lease");json j;input>>j;if(j.at("version")!=1||!token_valid(j.at("token").get<std::string>())||j.at("pid").get<DWORD>()==0)throw std::runtime_error("Invalid display lease");(void)unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths"));(void)unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"));return j;}
+inline void write(const json&j){fs::create_directories(file().parent_path());auto temporary=file();temporary+=L".tmp";{std::ofstream output(temporary,std::ios::binary|std::ios::trunc);output<<j.dump();output.flush();if(!output)throw std::runtime_error("Display lease could not be saved");}if(!MoveFileExW(temporary.c_str(),file().c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Display lease could not be committed");}
+inline bool current(const std::string&t){try{return read().at("token")==t;}catch(...){return false;}}
+inline bool owner_identity(HANDLE owner,const json&j){if(creation(owner)!=j.at("start").get<unsigned long long>())return false;wchar_t name[32768]{};DWORD length=32768;if(!QueryFullProcessImageNameW(owner,0,name,&length))return false;auto expected=(root()/L"sunshine.exe").wstring();return CompareStringOrdinal(name,(int)length,expected.c_str(),(int)expected.size(),TRUE)==CSTR_EQUAL;}
+inline bool other_host_busy(){auto session=WinHttpOpen(L"Luma display recovery",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0);if(!session)return true;WinHttpSetTimeouts(session,500,500,500,500);auto connection=WinHttpConnect(session,L"127.0.0.1",47989,0);auto request=connection?WinHttpOpenRequest(connection,L"GET",L"/serverinfo",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0):nullptr;std::string body;bool responded=request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr);if(responded){char buffer[4096];DWORD count=0;while(body.size()<8192&&WinHttpReadData(request,buffer,sizeof(buffer),&count)&&count)body.append(buffer,count);}if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return responded&&body.find("SUNSHINE_SERVER_FREE")==std::string::npos;}
+inline void remove_owned(const json&j){if(!j.value("bound",false))return;auto raw=j.at("guid").get<std::vector<unsigned char>>();if(raw.size()!=sizeof(GUID))return;GUID guid;memcpy(&guid,raw.data(),sizeof(guid));handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));if(driver.value!=INVALID_HANDLE_VALUE&&SUDOVDA::CheckProtocolCompatible(driver.value))(void)SUDOVDA::RemoveVirtualDisplay(driver.value,guid);}
+inline bool restore(const std::string&t,bool normal){
+ for(int attempt=0;attempt<30;attempt++){
+  if(!current(t)){log("skip replaced lease "+t);return true;}
+  try{
+   auto j=read();handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
+   topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
+   for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
+   auto decision=guard_policy::decide({true,alive,normal,foreign,other_host_busy(),own,matches(baseline,active)});
+   if(decision==guard_policy::action::already_restored){remove_owned(j);if(current(t))fs::remove(file());log("already restored "+t);return true;}
+   if(decision==guard_policy::action::restore){
+    if(!current(t))return true;
+    // Validate the exact stored physical arrangement before applying it. No
+    // unscoped /extend fallback may override another user's current layout.
+    if(!baseline.paths.empty()){
+     auto flags=SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES;
+     auto code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_VALIDATE);
+     if(!code)code=SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),flags|SDC_APPLY|SDC_SAVE_TO_DATABASE);
+     if(code){log("restore retry code "+std::to_string(code));Sleep(500);continue;}
+    }
+    remove_owned(j);
+    if(matches(baseline,query())){if(current(t))fs::remove(file());log("restored "+t);return true;}
+   }
+  }catch(const std::exception&e){log(std::string("recovery retry: ")+e.what());}
+  Sleep(500);
+ }
+ log("recovery pending; ownership/device state prevented safe restoration "+t);return false;
+}
+inline int guardian(const std::string&t,bool stale=false){
+ if(!token_valid(t))return 2;
+ handle mutex(CreateMutexW(nullptr,TRUE,event_name(t,L"-watcher").c_str()));auto mutex_error=GetLastError();if(!mutex.value)return 3;
+ if(mutex_error==ERROR_ALREADY_EXISTS){if(!stale)return 3;auto waited=WaitForSingleObject(mutex.value,16000);if(waited!=WAIT_OBJECT_0&&waited!=WAIT_ABANDONED)return 3;if(!current(t))return 0;}
+ try{
+  auto j=read();if(j.at("token")!=t)return 0;
+  handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));
+  bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
+  if(stale&&alive)return 0;
+  if(!stale){
+   if(!alive)return restore(t,false)?0:4;
+   handle ready(OpenEventW(EVENT_MODIFY_STATE,FALSE,event_name(t,L"-ready").c_str()));
+   handle release(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-release").c_str()));
+   if(!ready.value||!release.value)return 2;
+   SetEvent(ready.value);log("armed "+t);
+   HANDLE waits[]={owner.value,release.value};auto reason=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+   if(reason!=WAIT_OBJECT_0&&reason!=WAIT_OBJECT_0+1)return 2;
+   log(std::string(reason==WAIT_OBJECT_0?"engine exited ":"release requested ")+t);
+   return restore(t,reason==WAIT_OBJECT_0+1)?0:4;
+  }
+  return restore(t,false)?0:4;
+ }catch(const std::exception&e){log(std::string("guardian failed: ")+e.what());return 2;}
+}
+inline handle child,ready_event,release_event;
+inline std::string active_token;
+inline bool launch(){
+ ready_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-ready").c_str()));release_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-release").c_str()));
+ if(!ready_event.value||!release_event.value)return false;
+ std::wstring command=L"\""+(root()/L"LumaDisplayGuard.exe").wstring()+L"\" --luma-display-guard "+std::wstring(active_token.begin(),active_token.end());
+ STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION info{};
+ DWORD flags=CREATE_NO_WINDOW;BOOL in_job=FALSE;IsProcessInJob(GetCurrentProcess(),nullptr,&in_job);
+ if(in_job){JOBOBJECT_EXTENDED_LIMIT_INFORMATION job{};if(!QueryInformationJobObject(nullptr,JobObjectExtendedLimitInformation,&job,sizeof(job),nullptr))return false;if(job.BasicLimitInformation.LimitFlags&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)flags|=CREATE_BREAKAWAY_FROM_JOB;}
+ if(!CreateProcessW((root()/L"LumaDisplayGuard.exe").c_str(),command.data(),nullptr,nullptr,FALSE,flags,nullptr,root().c_str(),&startup,&info))return false;
+ CloseHandle(info.hThread);child.reset(info.hProcess);HANDLE waits[]={ready_event.value,child.value};return WaitForMultipleObjects(2,waits,FALSE,2000)==WAIT_OBJECT_0;
+}
+inline bool begin(){try{
+ if(!active_token.empty()&&current(active_token)){
+  if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0)return false;
+  if(child.value&&WaitForSingleObject(child.value,0)==WAIT_TIMEOUT)return true;
+  return launch();
+ }
+ if(fs::exists(file())){log("previous recovery must finish before a new display lease");return false;}
+ auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return false;}
+ if(other_host_busy()){log("another host is busy; display lease refused");return false;}
+ active_token=new_token();auto start=creation(GetCurrentProcess());if(!start)return false;
+ json j={{"version",1},{"token",active_token},{"pid",GetCurrentProcessId()},{"start",start},{"bound",false},{"paths",bytes(baseline.paths)},{"modes",bytes(baseline.modes)}};
+ write(j);if(launch())return true;
+ // No display changes have happened yet. Failure to arm is fail-closed.
+ if(current(active_token))fs::remove(file());log("guardian did not arm; no topology change permitted");active_token.clear();return false;
+ }catch(const std::exception&e){log(std::string("lease failed: ")+e.what());return false;}}
+inline bool bind(const std::wstring&name,const GUID&guid){try{
+ if(active_token.empty()||!current(active_token))return false;auto j=read();auto current_topology=query();auto found=std::find_if(current_topology.paths.begin(),current_topology.paths.end(),[&](const auto&p){return source_name(p)==name;});if(found==current_topology.paths.end()||!virtual_source(*found))return false;
+ j["bound"]=true;j["ownedLow"]=found->targetInfo.adapterId.LowPart;j["ownedHigh"]=found->targetInfo.adapterId.HighPart;j["ownedTarget"]=found->targetInfo.id;
+ j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));write(j);return true;
+ }catch(...){return false;}}
+inline bool finish(){if(active_token.empty()||!current(active_token)){active_token.clear();return true;}if(!release_event.value)return false;SetEvent(release_event.value);if(!child.value||WaitForSingleObject(child.value,6000)!=WAIT_OBJECT_0)return false;DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;active_token.clear();child.reset();ready_event.reset();release_event.reset();return true;}
+inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}
+inline int controlled_test(){
+ wchar_t allowed[8]{};if(GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)!=1||allowed[0]!=L'1')return 2;
+ if(!begin())return 2;
+ handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));
+ if(driver.value==INVALID_HANDLE_VALUE||!SUDOVDA::CheckProtocolCompatible(driver.value)){(void)finish();return 2;}
+ GUID guid;if(BCryptGenRandom(nullptr,(PUCHAR)&guid,sizeof(guid),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0){(void)finish();return 2;}
+ SUDOVDA::VIRTUAL_DISPLAY_ADD_OUT added{};
+ if(!SUDOVDA::AddVirtualDisplay(driver.value,1920,1200,60000,guid,"Luma guard test",active_token.c_str(),added)){(void)finish();return 2;}
+ wchar_t name[CCHDEVICENAME]{};bool found=false;
+ for(int i=0;i<80;i++){if(SUDOVDA::GetAddedDisplayName(added,name)){found=true;break;}Sleep(25);}
+ if(!found||!bind(name,guid)){SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
+ auto t=query();auto j=read();auto path=std::find_if(t.paths.begin(),t.paths.end(),[&](const auto&p){return owned(p,j);});
+ if(path==t.paths.end()||path->sourceInfo.modeInfoIdx>=t.modes.size()||path->targetInfo.modeInfoIdx>=t.modes.size()){SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
+ DISPLAYCONFIG_PATH_INFO isolated=*path;std::vector<DISPLAYCONFIG_MODE_INFO> modes{t.modes[path->sourceInfo.modeInfoIdx],t.modes[path->targetInfo.modeInfoIdx]};
+ isolated.sourceInfo.modeInfoIdx=0;isolated.targetInfo.modeInfoIdx=1;modes[0].sourceMode.position={0,0};
+ auto flags=SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES;
+ auto code=SetDisplayConfig(1,&isolated,(UINT32)modes.size(),modes.data(),flags|SDC_VALIDATE);
+ if(!code)code=SetDisplayConfig(1,&isolated,(UINT32)modes.size(),modes.data(),flags|SDC_APPLY);
+ if(code){log("controlled topology test refused code "+std::to_string(code));SUDOVDA::RemoveVirtualDisplay(driver.value,guid);(void)finish();return 2;}
+ log("controlled virtual-only topology active; no encoder or game was started "+active_token);
+ Sleep(1000);TerminateProcess(GetCurrentProcess(),74);return 74;
+}
+inline int smoke_test(){if(!begin())return 2;log("smoke parent termination; display was not changed "+active_token);TerminateProcess(GetCurrentProcess(),74);return 74;}
+}
+#endif
