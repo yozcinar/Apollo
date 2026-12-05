@@ -70,7 +70,9 @@ std::optional<std::filesystem::path> existing_channel_path(const std::filesystem
   // Stable web ports: legacy 47990 and the reserved bases 48989, 48889 and 48789 (+1). The native image
   // path still has to match the channel, so a wrong port cannot select another channel's Host.
   if(web_port==47990||web_port==48990||web_port==48890||web_port==48790){native=local/L"Luma"/L"PC"/L"Host"/L"sunshine.exe";host=local/L"Programs"/L"Luma Host"/L"Luma-Host.exe";}
-  else if(web_port==49990){native=local/L"Luma"/L"RemoteTest"/L"PC"/L"Host"/L"sunshine.exe";host=local/L"Programs"/L"Luma Host Test"/L"Luma-Host-Test.exe";}
+  // Test web ports: 46990 (base 46989, below Windows' dynamic port range since 26 Nov 2026) and the
+  // legacy 49990, which an install still on 49989 keeps for a start whose new ports were busy.
+  else if(web_port==46990||web_port==49990){native=local/L"Luma"/L"RemoteTest"/L"PC"/L"Host"/L"sunshine.exe";host=local/L"Programs"/L"Luma Host Test"/L"Luma-Host-Test.exe";}
   else return {};
   if(!same(native.lexically_normal().wstring(),native_image.lexically_normal().wstring()))return {};
   return host.lexically_normal();
