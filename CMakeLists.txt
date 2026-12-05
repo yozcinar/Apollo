@@ -62,6 +62,9 @@ include(${CMAKE_MODULE_PATH}/compile_definitions/common.cmake)
 # target definitions
 include(${CMAKE_MODULE_PATH}/targets/common.cmake)
 
+# Optional canonical Luma product metadata for the private managed Host.
+include(${CMAKE_SOURCE_DIR}/cmake/LumaProductRelease.cmake)
+
 # packaging
 include(${CMAKE_MODULE_PATH}/packaging/common.cmake)
 

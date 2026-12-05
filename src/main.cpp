@@ -23,6 +23,9 @@
 #include "uuid.h"
 #include "video.h"
 #include "luma_display_guard.h"
+#ifdef LUMA_PRODUCT_RELEASE
+#include "luma_product_release.h"
+#endif
 
 #ifdef _WIN32
   #include "platform/windows/misc.h"
@@ -98,6 +101,13 @@ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
 #endif
 
 int main(int argc, char *argv[]) {
+#ifdef LUMA_PRODUCT_RELEASE
+  // Metadata exits before services, config files, GPU or display initialization.
+  if(argc==2 && std::string_view(argv[1])=="--luma-product-info") {
+    std::cout << luma_native_product_json << std::endl;
+    return 0;
+  }
+#endif
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
   // A separate process enters before any capture/encoder/stream initialization.
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);

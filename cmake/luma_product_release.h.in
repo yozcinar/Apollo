@@ -1,0 +1,3 @@
+// Generated from the canonical release manifest by CMake; never hand stamp.
+#pragma once
+inline constexpr char luma_native_product_json[] = R"LUMAJSON(@LUMA_NATIVE_PRODUCT_JSON@)LUMAJSON";
