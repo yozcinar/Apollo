@@ -29,6 +29,7 @@ extern "C" {
 #include "network.h"
 #include "platform/common.h"
 #include "process.h"
+#include "luma_display_guard.h"
 #include "stream.h"
 #include "sync.h"
 #include "system_tray.h"
@@ -2070,20 +2071,12 @@ namespace stream {
       if (--running_sessions == 0) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
-#ifdef LUMA_MANAGED_UI
-          // Keep the game and display alive while the client recovers. Resume
-          // increments the epoch, invalidating this delayed display restoration.
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+          // The separate Host guardian owns the monotonic recovery deadline.
+          // HTTP preparation/rejected retries never reset or cancel it.
           std::lock_guard lock(proc::managed_session.mutex);
-          const auto state=proc::managed_session.snapshot();
-          const auto epoch=++proc::managed_session.display_epoch;
-          const bool release=proc::managed_session.release_display;
-          auto restore=[state,epoch]() {
-            std::lock_guard lock(proc::managed_session.mutex);
-            if(proc::managed_session.display_epoch!=epoch || proc::managed_session.snapshot().session!=state.session) return;
-            proc::proc.release_display();
-          };
-          if(release) restore();
-          else task_pool.pushDelayed(restore,60s);
+          luma::display_guard::set_streaming(false);
+          if(proc::managed_session.release_display && proc::proc.release_display())proc::proc.finish_empty_desktop();
           revert_display_config=false;
 #else
           proc::proc.pause();
@@ -2136,6 +2129,9 @@ namespace stream {
 
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+        luma::display_guard::set_streaming(true);
+#endif
         platf::streaming_will_start();
         proc::proc.resume();
       }

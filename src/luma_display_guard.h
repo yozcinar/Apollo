@@ -47,6 +47,7 @@ inline bool current(const std::string&t){try{return read().at("token")==t;}catch
 inline bool owner_identity(HANDLE owner,const json&j){if(creation(owner)!=j.at("start").get<unsigned long long>())return false;wchar_t name[32768]{};DWORD length=32768;if(!QueryFullProcessImageNameW(owner,0,name,&length))return false;auto expected=(root()/L"sunshine.exe").wstring();return CompareStringOrdinal(name,(int)length,expected.c_str(),(int)expected.size(),TRUE)==CSTR_EQUAL;}
 inline bool other_host_busy(){auto session=WinHttpOpen(L"Luma display recovery",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0);if(!session)return true;WinHttpSetTimeouts(session,500,500,500,500);auto connection=WinHttpConnect(session,L"127.0.0.1",47989,0);auto request=connection?WinHttpOpenRequest(connection,L"GET",L"/serverinfo",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0):nullptr;std::string body;bool responded=request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr);if(responded){char buffer[4096];DWORD count=0;while(body.size()<8192&&WinHttpReadData(request,buffer,sizeof(buffer),&count)&&count)body.append(buffer,count);}if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return responded&&body.find("SUNSHINE_SERVER_FREE")==std::string::npos;}
 inline void remove_owned(const json&j){if(!j.value("bound",false))return;auto raw=j.at("guid").get<std::vector<unsigned char>>();if(raw.size()!=sizeof(GUID))return;GUID guid;memcpy(&guid,raw.data(),sizeof(guid));handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));if(driver.value!=INVALID_HANDLE_VALUE&&SUDOVDA::CheckProtocolCompatible(driver.value))(void)SUDOVDA::RemoveVirtualDisplay(driver.value,guid);}
+inline bool stream_active(const std::string&t){handle event(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));return event.value&&WaitForSingleObject(event.value,0)==WAIT_OBJECT_0;}
 inline bool restore(const std::string&t,bool normal){
  for(int attempt=0;attempt<30;attempt++){
   if(!current(t)){log("skip replaced lease "+t);return true;}
@@ -54,7 +55,7 @@ inline bool restore(const std::string&t,bool normal){
    auto j=read();handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
    topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
    for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
-   auto decision=guard_policy::decide({true,alive,normal,foreign,other_host_busy(),own,matches(baseline,active)});
+   auto decision=guard_policy::decide({true,alive,normal,foreign,other_host_busy()||(alive&&stream_active(t)),own,matches(baseline,active)});
    if(decision==guard_policy::action::already_restored){remove_owned(j);if(current(t))fs::remove(file());log("already restored "+t);return true;}
    if(decision==guard_policy::action::restore){
     if(!current(t))return true;
@@ -88,26 +89,56 @@ inline int guardian(const std::string&t,bool stale=false){
    handle ready(OpenEventW(EVENT_MODIFY_STATE,FALSE,event_name(t,L"-ready").c_str()));
    handle release(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-release").c_str()));
    if(!ready.value||!release.value)return 2;
+   handle streaming(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-streaming").c_str()));
+   handle disconnected(OpenEventW(SYNCHRONIZE,FALSE,event_name(t,L"-disconnected").c_str()));
+   if(!streaming.value||!disconnected.value)return 2;
+   guard_policy::grace_deadline grace(GetTickCount64());
    SetEvent(ready.value);log("armed "+t);
-   HANDLE waits[]={owner.value,release.value};auto reason=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
-   if(reason!=WAIT_OBJECT_0&&reason!=WAIT_OBJECT_0+1)return 2;
-   log(std::string(reason==WAIT_OBJECT_0?"engine exited ":"release requested ")+t);
-   return restore(t,reason==WAIT_OBJECT_0+1)?0:4;
+   bool active=false;
+   for(;;){
+    HANDLE idle_waits[]={owner.value,release.value,streaming.value,disconnected.value};
+    HANDLE active_waits[]={owner.value,release.value,disconnected.value};
+    auto reason=WaitForMultipleObjects(active?3:4,active?active_waits:idle_waits,FALSE,active?INFINITE:grace.remaining(GetTickCount64()));
+    if(reason==WAIT_OBJECT_0||reason==WAIT_OBJECT_0+1){
+     log(std::string(reason==WAIT_OBJECT_0?"engine exited ":"release requested ")+t);
+     return restore(t,reason==WAIT_OBJECT_0+1)?0:4;
+    }
+    if(reason==WAIT_TIMEOUT){
+     if(stream_active(t)){active=true;grace.connected();continue;}
+     log("inactive stream grace expired "+t);
+     bool restored=restore(t,true);
+     if(!restored&&current(t)&&stream_active(t)){active=true;grace.connected();continue;}
+     return restored?0:4;
+    }
+    if(!active&&reason==WAIT_OBJECT_0+2){active=true;grace.connected();log("stream connected "+t);continue;}
+    if((active&&reason==WAIT_OBJECT_0+2)||(!active&&reason==WAIT_OBJECT_0+3)){
+     active=false;grace.disconnected(GetTickCount64());log("stream disconnected; independent 60s recovery armed "+t);continue;
+    }
+    return 2;
+   }
   }
   return restore(t,false)?0:4;
  }catch(const std::exception&e){log(std::string("guardian failed: ")+e.what());return 2;}
 }
-inline handle child,ready_event,release_event;
+inline handle child,ready_event,release_event,streaming_event,disconnected_event;
 inline std::string active_token;
 inline bool launch(){
  ready_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-ready").c_str()));release_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-release").c_str()));
- if(!ready_event.value||!release_event.value)return false;
+ streaming_event.reset(CreateEventW(nullptr,TRUE,FALSE,event_name(active_token,L"-streaming").c_str()));
+ disconnected_event.reset(CreateEventW(nullptr,FALSE,FALSE,event_name(active_token,L"-disconnected").c_str()));
+ if(!ready_event.value||!release_event.value||!streaming_event.value||!disconnected_event.value)return false;
  std::wstring command=L"\""+(root()/L"LumaDisplayGuard.exe").wstring()+L"\" --luma-display-guard "+std::wstring(active_token.begin(),active_token.end());
  STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION info{};
  DWORD flags=CREATE_NO_WINDOW;BOOL in_job=FALSE;IsProcessInJob(GetCurrentProcess(),nullptr,&in_job);
  if(in_job){JOBOBJECT_EXTENDED_LIMIT_INFORMATION job{};if(!QueryInformationJobObject(nullptr,JobObjectExtendedLimitInformation,&job,sizeof(job),nullptr))return false;if(job.BasicLimitInformation.LimitFlags&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)flags|=CREATE_BREAKAWAY_FROM_JOB;}
  if(!CreateProcessW((root()/L"LumaDisplayGuard.exe").c_str(),command.data(),nullptr,nullptr,FALSE,flags,nullptr,root().c_str(),&startup,&info))return false;
  CloseHandle(info.hThread);child.reset(info.hProcess);HANDLE waits[]={ready_event.value,child.value};return WaitForMultipleObjects(2,waits,FALSE,2000)==WAIT_OBJECT_0;
+}
+inline bool owns_current_lease(){return !active_token.empty()&&current(active_token);}
+inline void set_streaming(bool active){
+ if(!owns_current_lease())return;
+ if(active){if(streaming_event.value)SetEvent(streaming_event.value);}
+ else {if(streaming_event.value)ResetEvent(streaming_event.value);if(disconnected_event.value)SetEvent(disconnected_event.value);}
 }
 inline bool begin(){try{
  if(!active_token.empty()&&current(active_token)){
@@ -129,7 +160,7 @@ inline bool bind(const std::wstring&name,const GUID&guid){try{
  j["bound"]=true;j["ownedLow"]=found->targetInfo.adapterId.LowPart;j["ownedHigh"]=found->targetInfo.adapterId.HighPart;j["ownedTarget"]=found->targetInfo.id;
  j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));write(j);return true;
  }catch(...){return false;}}
-inline bool finish(){if(active_token.empty()||!current(active_token)){active_token.clear();return true;}if(!release_event.value)return false;SetEvent(release_event.value);if(!child.value||WaitForSingleObject(child.value,6000)!=WAIT_OBJECT_0)return false;DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;active_token.clear();child.reset();ready_event.reset();release_event.reset();return true;}
+inline bool finish(){if(active_token.empty()||!current(active_token)){active_token.clear();return true;}if(!release_event.value)return false;SetEvent(release_event.value);if(!child.value||WaitForSingleObject(child.value,6000)!=WAIT_OBJECT_0)return false;DWORD code=1;GetExitCodeProcess(child.value,&code);if(code||current(active_token))return false;active_token.clear();child.reset();ready_event.reset();release_event.reset();streaming_event.reset();disconnected_event.reset();return true;}
 inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}
 inline int controlled_test(){
  wchar_t allowed[8]{};if(GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)!=1||allowed[0]!=L'1')return 2;

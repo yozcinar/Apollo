@@ -664,6 +664,7 @@ namespace confighttp {
         if (!proc::proc.release_display()) {
           send_response(response,{{"status",false},{"outcome","displayRestoreFailed"}});return;
         }
+        proc::proc.finish_empty_desktop();
       }
       send_response(response,{{"status",true},{"outcome","released"}});
     }catch(const std::exception &) {send_response(response,{{"status",false}});}

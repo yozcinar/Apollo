@@ -140,6 +140,9 @@ namespace proc {
     boost::process::v1::environment get_env();
     bool prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session);
     bool release_display();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    bool finish_empty_desktop();
+#endif
     void resume();
     void pause();
     bool close_gracefully();

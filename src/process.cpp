@@ -621,27 +621,50 @@ namespace proc {
 
   bool proc_t::prepare_display(std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-    ++managed_session.display_epoch;
-    managed_session.release_display = false;
+    // Preparation is not an established stream. Failed retries cannot cancel recovery.
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+    if(this->virtual_display && !luma::display_guard::owns_current_lease()) {
+      this->virtual_display=false;this->display_name.clear();
+      if(_launch_session)_launch_session->virtual_display=false;
+      config::video.output_name=initial_display;
+    }
+#endif
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
     if (!luma::display_guard::begin()) {
       BOOST_LOG(error) << "Luma display guardian could not arm. Display preparation stopped before changing topology.";
       return false;
     }
 #endif
+    bool prepared=false;
+    auto failed_prepare=util::fail_guard([&]{if(!prepared){BOOST_LOG(error)<<"Luma display preparation failed; restoring the owned display lease.";(void)release_display();}});
     const auto render_width = launch_session->width ? launch_session->width : 1920;
     const auto render_height = launch_session->height ? launch_session->height : 1080;
 #ifdef _WIN32
     if (this->virtual_display && _launch_session) {
-      launch_session->display_guid = _launch_session->display_guid;
-      launch_session->virtual_display = true;
-      const int fps = launch_session->fps < 1000 ? launch_session->fps * 1000 : launch_session->fps;
-      if (VDISPLAY::changeDisplaySettings(platf::from_utf8(this->display_name).c_str(), render_width, render_height, fps) != ERROR_SUCCESS) return false;
-      config::video.output_name = display_device::map_display_name(this->display_name);
-      display_device::configure_display(config::video, *launch_session);
-      display_device::reset_persistence();
-      _launch_session = launch_session;
-      return true;
+      const int fps=launch_session->fps<1000?launch_session->fps*1000:launch_session->fps;
+      const int previous_fps=_launch_session->fps<1000?_launch_session->fps*1000:_launch_session->fps;
+      DEVMODEW mode{};mode.dmSize=sizeof(mode);
+      bool current=EnumDisplaySettingsW(platf::from_utf8(this->display_name).c_str(),ENUM_CURRENT_SETTINGS,&mode);
+      bool unchanged=current&&mode.dmPelsWidth==render_width&&mode.dmPelsHeight==render_height&&
+        mode.dmDisplayFrequency==(DWORD)((fps+500)/1000)&&_launch_session->width==render_width&&_launch_session->height==render_height&&previous_fps==fps;
+      if(unchanged){
+        launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
+        config::video.output_name=display_device::map_display_name(this->display_name);
+        _launch_session=launch_session;prepared=true;return true;
+      }
+      BOOST_LOG(info)<<"Luma recreating owned virtual display for changed stream mode "<<render_width<<"x"<<render_height<<"@"<<fps;
+      // SudoVDA advertises the mode passed at creation; changing its GDI mode is
+      // not a general resolution-update API. Finish the old lease, then create
+      // a fresh owned display for the new negotiated mode. Never touch the game.
+#ifdef LUMA_MANAGED_UI
+      if(!release_display()||!luma::display_guard::begin())return false;
+#else
+      if(VDISPLAY::changeDisplaySettings(platf::from_utf8(this->display_name).c_str(),render_width,render_height,fps)!=ERROR_SUCCESS)return false;
+      launch_session->display_guid=_launch_session->display_guid;launch_session->virtual_display=true;
+      config::video.output_name=display_device::map_display_name(this->display_name);
+      display_device::configure_display(config::video,*launch_session);
+      display_device::reset_persistence();_launch_session=launch_session;prepared=true;return true;
+#endif
     }
 #endif
 #ifdef _WIN32
@@ -777,33 +800,47 @@ namespace proc {
       }
     }
 #endif
+    prepared=true;
     return true;
   }
 
   bool proc_t::release_display() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
-#ifdef _WIN32
-    if (this->virtual_display && _launch_session) {
-      if (!VDISPLAY::removeVirtualDisplay(_launch_session->display_guid)) {
-        BOOST_LOG(error) << "Luma virtual display could not be released.";
-        return false;
-      }
-      this->virtual_display = false;
-      _launch_session->virtual_display = false;
-      this->display_name.clear();
-      config::video.output_name = initial_display;
-    }
-#endif
-    display_device::revert_configuration();
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
-    if (!luma::display_guard::finish()) {
-      BOOST_LOG(error) << "Luma display restoration is pending in the independent guardian.";
-      return false;
+    // Signal independent restoration even if the in-process driver cleanup
+    // would fail. The guardian owns exact restoration and its virtual GUID.
+    if(!luma::display_guard::finish()) {
+      BOOST_LOG(error)<<"Luma display restoration is pending in the independent guardian.";return false;
+    }
+    this->virtual_display=false;
+    if(_launch_session)_launch_session->virtual_display=false;
+    this->display_name.clear();config::video.output_name=initial_display;
+    display_device::reset_persistence();
+    return true;
+#else
+#ifdef _WIN32
+    if(this->virtual_display&&_launch_session){
+      if(!VDISPLAY::removeVirtualDisplay(_launch_session->display_guid))return false;
+      this->virtual_display=false;_launch_session->virtual_display=false;
+      this->display_name.clear();config::video.output_name=initial_display;
     }
 #endif
+    display_device::revert_configuration();return true;
+#endif
+  }
+
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+  bool proc_t::finish_empty_desktop() {
+    std::lock_guard lifecycle_lock(managed_session.mutex);
+    // Only an empty desktop placeholder can end here. Never close a game,
+    // launcher, detached command, or process group through display release.
+    if (!luma::guard_policy::empty_desktop(_app.name, placebo,
+        !_app.cmd.empty(), bool(_process), bool(_process_group), !_app.detached.empty())) return false;
+    terminate(false, false);
     return true;
   }
 
+#endif
   void proc_t::resume() {
     std::lock_guard lifecycle_lock(managed_session.mutex);
     ++managed_session.display_epoch; managed_session.release_display=false;

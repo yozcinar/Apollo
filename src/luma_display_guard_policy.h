@@ -10,3 +10,19 @@ constexpr action decide(evidence e) {
   return action::restore;
 }
 }
+
+#include <string_view>
+namespace luma::guard_policy {
+constexpr bool empty_desktop(std::string_view name,bool placeholder,bool command,bool process,bool group,bool detached) {
+ return (name=="Desktop"||name=="Virtual Display")&&placeholder&&!command&&!process&&!group&&!detached;
+}
+
+struct grace_deadline {
+ unsigned long long deadline;
+ explicit grace_deadline(unsigned long long now):deadline(now+60000){}
+ void connected(){deadline=0;}
+ void disconnected(unsigned long long now){if(!deadline)deadline=now+60000;}
+ bool expired(unsigned long long now)const{return deadline&&now>=deadline;}
+ unsigned long remaining(unsigned long long now)const{return deadline?(now>=deadline?0:(unsigned long)(deadline-now)):0xffffffffUL;}
+};
+}
