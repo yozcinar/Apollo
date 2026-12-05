@@ -492,6 +492,9 @@ namespace proc {
         // This is to prevent the issue where users reboot their PC and need to log in with Sunshine.
         // permission_denied is typically returned when the user impersonation fails, which can happen when user is not signed in yet.
         if (!(_app.cmd.empty() && ec == std::errc::permission_denied)) {
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+          luma::start_failure::reject(ec == std::errc::permission_denied ? "gamePreparationDenied" : "gamePreparationFailed");
+#endif
           return -1;
         }
       }
@@ -500,6 +503,9 @@ namespace proc {
       auto ret = child.exit_code();
       if (ret != 0 && ec != std::errc::permission_denied) {
         BOOST_LOG(error) << '[' << cmd.do_cmd << "] failed with code ["sv << ret << ']';
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+        luma::start_failure::reject("gamePreparationFailed");
+#endif
         return -1;
       }
     }
@@ -530,6 +536,9 @@ namespace proc {
       _process = platf::run_command(_app.elevated, true, _app.cmd, working_dir, _env, _pipe.get(), ec, &_process_group);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << _app.cmd << "]: System: "sv << ec.message();
+#if defined(_WIN32) && defined(LUMA_MANAGED_UI)
+        luma::start_failure::reject(ec == std::errc::permission_denied ? "gameLaunchDenied" : "gameLaunchFailed");
+#endif
         return -1;
       }
     }

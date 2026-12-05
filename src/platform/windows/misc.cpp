@@ -980,6 +980,18 @@ namespace platf {
     // console on the gaming desktop. CREATE_NO_WINDOW only affects console
     // processes; real game GUIs and OS permission prompts remain visible.
     creation_flags |= CREATE_NO_WINDOW;
+    BOOL in_job = FALSE;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION inherited{};
+    if (IsProcessInJob(GetCurrentProcess(), nullptr, &in_job) && in_job &&
+        QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &inherited, sizeof(inherited), nullptr) &&
+        inherited.BasicLimitInformation.LimitFlags == 0) {
+      // WinUI/task launch can put the Host in a tracking-only job which
+      // forbids explicit breakaway. It has no lifetime/resource limits.
+      // Windows 10+ nests our per-game job atomically via JOB_LIST instead.
+      // Never drop breakaway for an unknown or kill-on-close/restricted job.
+      creation_flags &= ~CREATE_BREAKAWAY_FROM_JOB;
+      BOOST_LOG(debug) << "Luma launch inherits an unrestricted tracking job; per-game ownership remains nested.";
+    }
 #else
     // Preserve upstream behavior outside the Luma managed host.
     creation_flags |= interactive ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
