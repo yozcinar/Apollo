@@ -23,6 +23,7 @@
 // local includes
 #include "config.h"
 #include "luma_driver_gate.h"
+#include "luma_trust_recovery.h"
 #include "display_device.h"
 #include "file_handler.h"
 #include "globals.h"
@@ -386,6 +387,7 @@ namespace nvhttp {
   void add_authorized_client(const p_named_cert_t& named_cert_p) {
 #ifdef LUMA_MANAGED_UI
     std::lock_guard native_client_lock(managed_pairing_mutex);
+    if(luma::trust_recovery::admission_blocked()){BOOST_LOG(warning)<<"Native certificate addition rejected while Host approval recovery is pending";return;}
 #endif
     client_t &client = client_root;
     client.named_devices.push_back(named_cert_p);
@@ -765,6 +767,14 @@ namespace nvhttp {
       response->close_connection_after_response = true;
     });
 
+#ifdef LUMA_MANAGED_UI
+    if(luma::trust_recovery::admission_blocked()) {
+      tree.put("root.<xmlattr>.status_code",503);
+      tree.put("root.<xmlattr>.status_message","Host approval recovery is pending");
+      return;
+    }
+#endif
+
     if (!config::sunshine.enable_pairing) {
       tree.put("root.<xmlattr>.status_code", 403);
       tree.put("root.<xmlattr>.status_message", "Pairing is disabled for this instance");
@@ -983,6 +993,7 @@ namespace nvhttp {
   }
   bool approve_managed_pairing(const std::string &request_id, std::string pin, std::string name, const std::string &certificate_sha256) {
     std::lock_guard<std::recursive_mutex> lock(managed_pairing_mutex);
+    if(luma::trust_recovery::admission_blocked())return false;
     expire_managed_pairing();
     if (pin.size() != 4 || !std::all_of(pin.begin(),pin.end(),[](unsigned char c) { return c >= '0' && c <= '9'; })) return false;
     for (auto &[id, session] : map_id_sess) {
@@ -1196,10 +1207,27 @@ namespace nvhttp {
     std::lock_guard lock(unknown_start_effects_mutex);
     return !unknown_start_effects_overflow&&!unknown_start_effects.count(owner.client+owner.operation);
   }
+  bool managed_client_allowed(const std::string& client) {
+    if(luma::trust_recovery::admission_blocked())return false;
+    std::lock_guard lock(managed_pairing_mutex);
+    for(const auto& cert:client_root.named_devices)
+      if(cert->uuid==client)return bool(cert->perm&PERM::_allow_view);
+    return false;
+  }
+  bool managed_request_allowed(req_https_t request) {
+    if(luma::trust_recovery::admission_blocked())return false;
+    std::lock_guard lock(managed_pairing_mutex);
+    auto presented=std::static_pointer_cast<crypto::named_cert_t>(request->userp);
+    auto current=luma::trust_recovery::current_client(client_root.named_devices,presented);
+    if(!current)return false;
+    request->userp=current; // Refresh permissions; cached TLS is not authority.
+    return true;
+  }
   bool managed_start_allowed(const luma::start_intent::scope& scope,const std::string& legacy_client) {
+    if(luma::trust_recovery::admission_blocked())return false;
     if(!luma::driver_gate::available())return false;
     auto journal=managed_start_journal();
-    if(scope.empty())return journal&&!legacy_client.empty()&&luma::start_intent::legacy_effect(*journal,legacy_client);
+    if(scope.empty())return journal&&!legacy_client.empty()&&luma::start_intent::legacy_effect(*journal,legacy_client)&&managed_client_allowed(legacy_client);
     if(!journal||!luma::start_intent::owned_effect(*journal,scope)||!start_effects_known(scope))return false;
     const auto intent=journal->intent(scope.client,scope.operation);if(!intent)return false;
     std::lock_guard lock(managed_pairing_mutex);
@@ -1336,6 +1364,7 @@ namespace nvhttp {
     auto journal=managed_start_journal();if(!journal)return failure("nativeUnavailable");
     const auto fingerprint=data.at("engineCertificateFingerprint").get<std::string>();
     const bool play=action=="begin"&&data.at("kind")=="play";
+    if(action=="begin"&&luma::trust_recovery::admission_blocked())return failure("nativeUnavailable");
     auto client=managed_start_owner(fingerprint,play);if(!client)return failure("unauthorized");
     const auto operation=data.at("operationID").get<std::string>();
     if(!luma::start_intent::canonical_uuid(operation))return failure("invalid");
@@ -1391,6 +1420,11 @@ namespace nvhttp {
   nlohmann::json get_all_clients() {
 #ifdef LUMA_MANAGED_UI
     std::lock_guard native_client_lock(managed_pairing_mutex);
+    try {
+      luma::trust_recovery::checkpoint_empty(luma::trust_recovery::utf8_path(config::nvhttp.file_state),
+        luma::trust_recovery::module_path(),client_root.named_devices.empty(),[]{save_state();});
+    } catch(const std::exception& failure) {BOOST_LOG(error)<<"Native empty trust checkpoint remains pending: "<<failure.what();}
+
 #endif
     nlohmann::json named_cert_nodes = nlohmann::json::array();
     client_t &client = client_root;
@@ -1627,6 +1661,14 @@ namespace nvhttp {
       response->write(data.str());
       response->close_connection_after_response = true;
     });
+
+#ifdef LUMA_MANAGED_UI
+    if(luma::trust_recovery::admission_blocked()) {
+      tree.put("root.<xmlattr>.status_code",503);
+      tree.put("root.<xmlattr>.status_message","Host approval recovery is pending");
+      return;
+    }
+#endif
 
     auto args = request->parse_query_string();
 
@@ -1869,6 +1911,14 @@ namespace nvhttp {
       response->write(data.str());
       response->close_connection_after_response = true;
     });
+
+#ifdef LUMA_MANAGED_UI
+    if(luma::trust_recovery::admission_blocked()) {
+      tree.put("root.<xmlattr>.status_code",503);
+      tree.put("root.<xmlattr>.status_message","Host approval recovery is pending");
+      return;
+    }
+#endif
 
     auto named_cert_p = get_verified_cert(request);
     if (!(named_cert_p->perm & PERM::_allow_view)) {
@@ -2205,6 +2255,10 @@ namespace nvhttp {
 
     // Verify certificates after establishing connection
     https_server.verify = [](req_https_t req, SSL *ssl) {
+#ifdef LUMA_MANAGED_UI
+      if(luma::trust_recovery::admission_blocked())return false;
+      std::lock_guard native_client_lock(managed_pairing_mutex);
+#endif
       crypto::x509_t x509 {
 #if OPENSSL_VERSION_MAJOR >= 3
         SSL_get1_peer_certificate(ssl)
@@ -2275,6 +2329,17 @@ namespace nvhttp {
     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
 
+#ifdef LUMA_MANAGED_UI
+    // TLS userp can outlive revocation and HTTP keepalive. Revalidate every
+    // protected GameStream request against live native certificate authority.
+    for(auto& route:https_server.resource)for(auto& method:route.second) {
+      auto execute=method.second;auto rejected=https_server.on_verify_failed;
+      method.second=[execute,rejected](resp_https_t response,req_https_t request){
+        if(!managed_request_allowed(request)){rejected(response,request);return;}
+        execute(response,request);
+      };
+    }
+#endif
     https_server.config.reuse_address = true;
     https_server.config.address = net::af_to_any_address_string(address_family);
     https_server.config.port = port_https;
@@ -2412,6 +2477,10 @@ namespace nvhttp {
   }
 
   bool unpair_client(const std::string_view uuid) {
+#ifdef LUMA_MANAGED_UI
+    // Recovery may never clear a different Host's configured trust file.
+    if(luma::trust_recovery::admission_blocked()&&!luma::trust_recovery::owns_state(config::nvhttp.file_state))return false;
+#endif
     bool removed = false;
     {
 #ifdef LUMA_MANAGED_UI

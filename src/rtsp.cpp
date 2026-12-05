@@ -27,6 +27,7 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
+#include "luma_trust_recovery.h"
 #include <future>
 #include "rtsp.h"
 #include "stream.h"
@@ -959,6 +960,12 @@ namespace rtsp_stream {
 
     auto seqn_str = std::to_string(req->sequenceNumber);
     option.content = const_cast<char *>(seqn_str.c_str());
+#ifdef LUMA_MANAGED_UI
+    if(!nvhttp::managed_client_allowed(session.unique_id)) {
+      respond(sock,session,&option,503,"Service Unavailable",req->sequenceNumber,{});
+      return;
+    }
+#endif
 
     std::string_view payload {req->payload, (size_t) req->payloadLength};
 
@@ -1235,6 +1242,12 @@ namespace rtsp_stream {
 
     auto seqn_str = std::to_string(req->sequenceNumber);
     option.content = const_cast<char *>(seqn_str.c_str());
+#ifdef LUMA_MANAGED_UI
+    if(!nvhttp::managed_client_allowed(session.unique_id)) {
+      respond(sock,session,&option,503,"Service Unavailable",req->sequenceNumber,{});
+      return;
+    }
+#endif
 
     respond(sock, session, &option, 200, "OK", req->sequenceNumber, {});
   }
