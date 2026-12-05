@@ -1165,7 +1165,7 @@ namespace nvhttp {
     auto journal=std::make_shared<luma::start_intent::journal>(uuid_util::uuid_t::generate().string(),[file](const std::string& bytes){return file->write(bytes);});
     std::string bytes;
     const bool exclusive_read=file->read(bytes); // read succeeds only while the file adapter owns its exclusive lock.
-    bool quiescent=false;
+    bool quiescent=false,runtime_quiescent=false;
     {
       std::lock_guard lock(proc::managed_session.mutex);
       const auto current=proc::managed_session.snapshot();
@@ -1173,17 +1173,28 @@ namespace nvhttp {
       const auto lease=fs::symlink_status(luma::display_guard::file(),error);
       const bool lease_absent=lease.type()==fs::file_type::not_found &&
         (!error||error==std::errc::no_such_file_or_directory);
-      quiescent=current.session.empty()&&current.app.empty()&&current.app_id.empty()&&current.owner.empty()&&
+      runtime_quiescent=current.session.empty()&&current.app.empty()&&current.app_id.empty()&&current.owner.empty()&&
         !proc::managed_session.closing&&!proc::managed_session.preparing_display&&!proc::managed_session.close_recovery_pending&&
         proc::managed_session.start_operation.empty()&&proc::managed_session.close_operation.empty()&&
         proc::managed_session.closing_session.empty()&&proc::managed_session.closing_owner.empty()&&
         proc::managed_session.recovery_session.empty()&&proc::managed_session.recovery_owner.empty()&&
         proc::managed_session.start_effects.quiescent()&&!rtsp_stream::active_or_draining()&&
-        luma::display_guard::active_token.empty()&&luma::display_guard::active_owner.empty()&&lease_absent;
+        luma::display_guard::active_token.empty()&&luma::display_guard::active_owner.empty();
+      quiescent=runtime_quiescent&&lease_absent;
     }
     // No lifecycle lock survives durable I/O. Admission is still unpublished,
     // so no claim/reservation can race this one startup-only normalization.
-    const luma::start_intent::journal::startup_recovery proof{exclusive_read,!managed_start_journal(),quiescent};
+    luma::start_intent::journal::startup_recovery proof{exclusive_read,!managed_start_journal(),quiescent};
+#if defined(_WIN32)
+    // Existing exclusive file owner + unpublished/quiescent native runtime.
+    // Missing legacy operation/revision is never reconstructed from the row.
+    auto completed=exclusive_read&&runtime_quiescent&&!managed_start_journal()?luma::display_guard::pin_completed_release():nullptr;
+    if(completed){
+      auto completion=completed->proof;completion.exclusive_writer=exclusive_read;
+      completion.admission_closed=!managed_start_journal();completion.runtime_quiescent=runtime_quiescent;
+      proof.completed_release=std::move(completion);proof.completed_pin=completed;
+    }
+#endif
     if(!exclusive_read||!journal->load(bytes,proof))BOOST_LOG(error)<<"Luma start journal unavailable; participating starts fail closed.";
     scoped_start_journal.store(std::move(journal));
   }
@@ -1251,7 +1262,10 @@ namespace nvhttp {
   // One bounded recovery worker. Cancel/query remain independent of lifecycle,
   // driver and RTSP joins. Intent acceptance never waits for this worker.
   class scoped_cleanup_worker {
-    std::mutex mutex;std::condition_variable wake;std::deque<luma::start_intent::scope> queue;
+    std::mutex mutex;std::condition_variable wake;struct work {luma::start_intent::scope owner;std::optional<luma::start_intent::journal::release_binding> completion{};bool preserved=false;};
+    std::deque<work> queue;
+    // Bounded in-flight identities only; no durable authority or second owner.
+    std::map<std::pair<std::string,std::string>,luma::start_intent::journal::release_binding> completed_bindings;
     luma::start_intent::cleanup_exclusion pending;bool stopping=false;std::thread worker;
     static void drain(const luma::start_intent::scope& owner) {
       auto journal=managed_start_journal();if(!journal)return;
@@ -1324,15 +1338,51 @@ namespace nvhttp {
       }
       (void)journal->finish(owner.client,owner.operation,verified,game_preserved,reason);
     }
+    void drain_completed(const luma::start_intent::journal::release_binding&binding,bool preserved) {
+#if defined(_WIN32)
+      auto journal=managed_start_journal();if(!journal)return;
+      const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+      for(;;){
+        // Every attempted writer commit obtains a nonblocking short root/op
+        // pin. A pending guardian never waits behind a pin held by this worker.
+        auto result=journal->complete_release(binding,preserved,[binding,preserved]()->std::shared_ptr<void>{
+          return luma::display_guard::pin_completed_release(binding,true,preserved);
+        });
+        if(result.state=="cancelled"&&result.cleanup=="verified")return;
+        if(result.error!="recoveryPending"){
+          luma::display_guard::log("completed release unresolved code="+result.error+" operation="+binding.operation);return;
+        }
+        bool stopping_now=false;{std::lock_guard lock(mutex);stopping_now=stopping;}
+        if(stopping_now){luma::display_guard::log("completed release unresolved code=workerStopping operation="+binding.operation);return;}
+        if(std::chrono::steady_clock::now()>=deadline){luma::display_guard::log("completed release unresolved code=receiptTimeout operation="+binding.operation);return;}
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // no root/op/journal lock held
+      }
+#else
+      (void)binding;(void)preserved;
+#endif
+    }
   public:
-    scoped_cleanup_worker():worker([this]{for(;;){luma::start_intent::scope owner;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;owner=queue.front();queue.pop_front();}drain(owner);{std::lock_guard lock(mutex);pending.finish(owner);}}}){}
+    scoped_cleanup_worker():worker([this]{for(;;){work item;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return stopping||!queue.empty();});if(stopping&&queue.empty())return;item=std::move(queue.front());queue.pop_front();}if(item.completion)drain_completed(*item.completion,item.preserved);else drain(item.owner);{std::lock_guard lock(mutex);pending.finish(item.owner);completed_bindings.erase({item.owner.client,item.owner.operation});}}}){}
     ~scoped_cleanup_worker(){{std::lock_guard lock(mutex);stopping=true;}wake.notify_one();worker.join();}
     bool enqueue(const luma::start_intent::scope& owner){
       if(owner.empty())return false;std::lock_guard lock(mutex);if(stopping)return false;
       const auto result=pending.enqueue(owner);
       if(result==luma::start_intent::cleanup_exclusion::enqueue_result::already_pending)return true;
       if(result!=luma::start_intent::cleanup_exclusion::enqueue_result::queued)return false;
-      queue.push_back(owner);wake.notify_one();return true;
+      queue.push_back({owner,{}});wake.notify_one();return true;
+    }
+    bool enqueue_completed(const luma::start_intent::journal::release_binding&binding,bool preserved){
+      if(!luma::start_intent::journal::valid_release_binding(binding))return false;
+      const luma::start_intent::scope owner{binding.operation,binding.client,binding.session,binding.app,binding.stream};
+      std::lock_guard lock(mutex);if(stopping)return false;
+      const auto result=pending.enqueue(owner);
+      if(result==luma::start_intent::cleanup_exclusion::enqueue_result::already_pending){
+        auto prior=completed_bindings.find({owner.client,owner.operation});
+        return prior!=completed_bindings.end()&&luma::start_intent::journal::same_release_identity(prior->second,binding);
+      }
+      if(result!=luma::start_intent::cleanup_exclusion::enqueue_result::queued)return false;
+      completed_bindings.emplace(std::make_pair(owner.client,owner.operation),binding);
+      queue.push_back({owner,binding,preserved});wake.notify_one();return true;
     }
     // Called before lifecycle reservation; no lifecycle/disk/network work is
     // performed while this worker mutex is held.
@@ -1344,6 +1394,15 @@ namespace nvhttp {
     }
   };
   std::atomic<std::shared_ptr<scoped_cleanup_worker>> start_cleanup;
+#if defined(_WIN32)
+  luma::start_intent::journal::release_capture capture_completed_start_release(const std::string&client,const std::string&session,const std::string&app,const std::string&stream,const std::string&lease){
+    DWORD own_session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&own_session)||!luma::display_guard::support_root_and_session(own_session))return {true,{}};
+    auto journal=managed_start_journal();return journal?journal->capture_release(client,session,app,stream,lease):luma::start_intent::journal::release_capture{};
+  }
+  bool queue_completed_start_release(const luma::start_intent::journal::release_binding&binding,bool preserved){
+    auto cleanup=start_cleanup.load();return cleanup&&cleanup->enqueue_completed(binding,preserved);
+  }
+#endif
   void queue_start_cleanup(const std::string& client,const std::string& operation) {
     auto journal=managed_start_journal();auto cleanup=start_cleanup.load();if(!journal||!cleanup)return;
     const auto state=journal->query(client,operation);const auto stream=journal->stream_for(client,operation);

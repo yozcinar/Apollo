@@ -1,4 +1,5 @@
 #pragma once
+#define LUMA_COMPLETED_START_RELEASE_V1 1
 #define LUMA_REBOOT_JOURNAL_V1 1
 #define LUMA_REBOOT_STREAM_PROBE_V1 1
 #define LUMA_START_EXISTING_V1 1
@@ -408,6 +409,75 @@ class journal {
   }
 
 public:
+  // Captured by the existing native start owner, never supplied by a peer.
+  struct release_binding {
+    std::string client,operation,session,app,stream,lease;
+    std::int32_t operation_revision=0,result_revision=0;
+  };
+  struct release_completion {
+    release_binding binding;
+    bool completed=false,game_preserved=false,exclusive_writer=false,admission_closed=false,runtime_quiescent=false;
+  };
+  struct release_capture {bool known=false;std::optional<release_binding> binding;};
+  static bool same_release_identity(const release_binding&a,const release_binding&b){return
+    a.client==b.client&&a.operation==b.operation&&a.session==b.session&&a.app==b.app&&a.stream==b.stream&&a.lease==b.lease&&a.operation_revision==b.operation_revision&&a.result_revision==b.result_revision;}
+  static bool valid_release_binding(const release_binding&b) {
+    return native_uuid(b.client)&&canonical_uuid(b.operation)&&native_uuid(b.session)&&native_uuid(b.app)&&
+      !b.stream.empty()&&b.stream.size()<=64&&b.lease.size()==32&&b.lease.find_first_not_of("0123456789abcdef")==std::string::npos&&
+      b.operation_revision>0&&b.result_revision>0&&b.result_revision<2147483647;
+  }
+private:
+  static entry* release_candidate(table&rows,const release_binding&b,bool current_runtime) {
+    if(!valid_release_binding(b))return nullptr;
+    entry* found=nullptr;std::size_t active=0;
+    for(auto&client:rows)for(auto&e:client.second.records) {
+      if(!unresolved(e)&&e.value.state!="streaming")continue;
+      ++active;
+      if(client.first!=b.client||e.intent.operation!=b.operation)continue;
+      if(e.tombstone||!e.effects||(current_runtime&&!e.created_current_runtime)||
+         e.value.operation_revision!=b.operation_revision||client.second.cursor!=b.operation_revision||
+         e.intent.expected!=b.operation_revision-1||e.value.result_revision!=b.result_revision||
+         e.value.session!=b.session||e.value.app!=b.app||e.stream!=b.stream||e.value.lease!=b.lease||
+         (e.value.state!="streaming"&&!(e.value.state=="cancelling"&&e.value.cancellation_requested&&e.value.cleanup=="blocked"&&e.value.error=="recoveryPending")))return nullptr;
+      found=&e;
+    }
+    return active==1?found:nullptr;
+  }
+  static void apply_release(entry&e,bool preserved) {
+    e.value.state="cancelled";e.value.cleanup="verified";e.value.error="none";
+    e.value.cancellation_requested=true;e.value.game_preserved=preserved;++e.value.result_revision;
+  }
+public:
+  release_capture capture_release(const std::string&client,const std::string&session,const std::string&app,
+                                  const std::string&stream,const std::string&lease) const {
+    std::lock_guard lock(state_mutex_);if(!ready_)return {};
+    auto ci=published_.find(client);
+    if(ci==published_.end()||!ci->second.required)return {true,{}}; // known legacy non-participant
+    for(const auto&e:ci->second.records)if(e.effects&&e.value.session==session&&e.value.app==app&&e.stream==stream&&e.value.lease==lease&&
+        e.value.state=="cancelled"&&e.value.cleanup=="verified")return {true,{}}; // already-retired paused session may still be closed
+    for(const auto&e:ci->second.records)if(e.created_current_runtime&&e.effects&&e.value.state=="streaming"&&
+        e.value.session==session&&e.value.app==app&&e.stream==stream&&e.value.lease==lease&&e.value.operation_revision==ci->second.cursor) {
+      release_binding b{client,e.intent.operation,session,app,stream,lease,e.value.operation_revision,e.value.result_revision};
+      if(valid_release_binding(b))return {true,b};
+    }
+    return {};
+  }
+  // Existing queued writer owns the only mutation. The returned pin holds exact
+  // receipt/lease/root exclusion through persist+publish, never through waiting.
+  result complete_release(release_binding b,bool preserved,std::function<std::shared_ptr<void>()> pin) {
+    return mutate(b.client,b.operation,[this,b,preserved,pin=std::move(pin)](table&next){
+      auto candidate=release_candidate(next,b,true);
+      if(!candidate)return rejected(b.operation,"operationChanged");
+      auto held=pin?pin():std::shared_ptr<void>{};if(!held)return rejected(b.operation,"recoveryPending");
+      apply_release(*candidate,preserved);return commit(std::move(next),b.client,b.operation);
+    });
+  }
+  static std::optional<std::string> reconcile_completed_release(const std::string&bytes,const release_completion&proof) {
+    if(!proof.completed||!proof.exclusive_writer||!proof.admission_closed||!proof.runtime_quiescent)return {};
+    table rows;if(bytes.empty()||!decode(bytes,rows))return {};
+    auto candidate=release_candidate(rows,proof.binding,false);if(!candidate)return {};
+    apply_release(*candidate,proof.game_preserved);return encode(rows);
+  }
   enum class cold_observation { empty, terminal, blocked, unknown };
   // Decode only; unlike load(), this never normalizes or persists a journal.
   // Callers must hold the existing exclusive journal-file lock until consumption.
@@ -488,6 +558,8 @@ public:
   // by an empty input only by the file adapter after distinguishing I/O errors.
   struct startup_recovery {
     bool exclusive_writer = false, admission_closed = false, runtime_quiescent = false;
+    std::optional<release_completion> completed_release{};
+    std::shared_ptr<void> completed_pin{};
   };
   bool load(const std::string &bytes) { return load(bytes, {}); }
   // Only the first, unpublished startup load may retire an interrupted intent
@@ -496,8 +568,13 @@ public:
   // This is not finish_no_effects: no same-runtime reservation is withdrawn.
   bool load(const std::string &bytes, startup_recovery proof) {
     if (load_started_.exchange(true)) return false;
+    std::string input=bytes;bool completed_changed=false;
+    if(proof.completed_release&&proof.completed_pin&&proof.exclusive_writer&&proof.admission_closed) {
+      auto terminal=reconcile_completed_release(bytes,*proof.completed_release);
+      if(terminal){input=std::move(*terminal);completed_changed=input!=bytes;}
+    }
     table next;
-    if (!canonical_uuid(boot_) || (!bytes.empty() && !decode(bytes, next)))
+    if (!canonical_uuid(boot_) || (!input.empty() && !decode(input, next)))
       return false;
     std::size_t active = 0;
     for (const auto &c : next)
@@ -505,7 +582,7 @@ public:
         if (unresolved(e) || e.value.state == "streaming") ++active;
     const bool recover = proof.exclusive_writer && proof.admission_closed && proof.runtime_quiescent &&
                          bytes.compare(0, 13, "LUMA-START-2\n") == 0 && active == 1;
-    bool changed = false;
+    bool changed = completed_changed;
     for (auto &c : next)
       for (auto &e : c.second.records)
         if (unresolved(e) || e.value.state == "streaming") {

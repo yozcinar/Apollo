@@ -240,6 +240,10 @@ namespace nvhttp {
   void managed_start_effect_unknown(const luma::start_intent::scope&);
   bool mark_start_streaming(const luma::start_intent::scope&);
   void queue_start_cleanup(const std::string&,const std::string&);
+#ifdef _WIN32
+  luma::start_intent::journal::release_capture capture_completed_start_release(const std::string&,const std::string&,const std::string&,const std::string&,const std::string&);
+  bool queue_completed_start_release(const luma::start_intent::journal::release_binding&,bool);
+#endif
   bool bind_start_lease(const luma::start_intent::scope&,const std::string&);
   nlohmann::json managed_start_action(const nlohmann::json&,const std::string&);
 #ifdef _WIN32

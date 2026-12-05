@@ -189,20 +189,34 @@ inline std::shared_ptr<existing_target_proof> pin_observed_target(
  auto proof=std::make_shared<existing_target_proof>(*identity,std::move(pinned),std::move(host));
  return proof->valid()?proof:std::shared_ptr<existing_target_proof>{};
 }
-struct operation {std::string id,owner,session,target,lease,request_signature;std::vector<game_process::identity> processes;std::vector<std::shared_ptr<pinned_process>> pinned;display_owner display;std::shared_ptr<void> held;json value;bool force=false;std::atomic<bool> restored{false};unsigned long long generation=0;};
+struct operation {std::string id,owner,session,target,lease,request_signature;std::vector<game_process::identity> processes;std::vector<std::shared_ptr<pinned_process>> pinned;display_owner display;std::shared_ptr<void> held;json value;bool force=false;std::optional<luma::start_intent::journal::release_binding> completion;bool start_completion_queued=false;std::atomic<bool> restored{false};unsigned long long generation=0;};
 class close_service {
  std::mutex mutex;std::condition_variable wake;std::deque<std::shared_ptr<operation>> queue;std::map<std::string,std::shared_ptr<operation>> records;std::map<std::string,std::pair<std::string,json>> terminal;std::deque<std::string> terminal_order;bool stopping=false,worker_active=false;std::thread worker;
  void update(const std::shared_ptr<operation>&op,const std::string&state,const std::string&error="none"){std::lock_guard lock(mutex);op->value["state"]=state;op->value["errorCode"]=error;}
+ // The binding is immutable before record publication. Queue state is owned
+ // by the existing service mutex; this path performs only bounded memory work.
+ bool queue_completion_locked(const std::shared_ptr<operation>&op){
+  if(!op->completion||op->start_completion_queued)return true;
+  if(!nvhttp::queue_completed_start_release(*op->completion,false))return false;
+  op->start_completion_queued=true;return true;
+ }
+ bool queue_completion(const std::shared_ptr<operation>&op){std::lock_guard lock(mutex);return queue_completion_locked(op);}
  void run(const std::shared_ptr<operation>&op){
   struct effects {
    close_service&service;const std::shared_ptr<operation>&op;
    bool stop_streams(){
     if(op->force){std::lock_guard lock(proc::managed_session.mutex);return (luma::display_guard::active_token.empty()||(luma::display_guard::active_token==op->lease&&luma::display_guard::active_owner==op->display))&&proc::managed_session.begin_detached_force(op->id,op->session,op->owner,op->generation);}
+    {std::lock_guard lifecycle(proc::managed_session.mutex);
+     auto&fence=proc::managed_session;const auto current=fence.snapshot();
+     if(fence.relationship_generation!=op->generation||!fence.closing||fence.close_operation!=op->id||fence.closing_session!=op->session||fence.closing_owner!=op->owner||!op->display.session_matches(current.session,current.app,current.owner))return false;
+    }
     if(!rtsp_stream::prepare_close(op->display))return false;
-    rtsp_stream::terminate_sessions();{std::lock_guard lock(service.mutex);op->value["streamStopped"]=true;}return true;
+    rtsp_stream::terminate_sessions();if(!rtsp_stream::await_drained())return false;
+    {std::lock_guard lock(service.mutex);op->value["streamStopped"]=true;}return true;
    }
    bool restore_display(){
     if(op->force||op->restored.load())return op->restored.load();
+    if(op->completion&&!display_guard::attach_release_binding(*op->completion))return false;
     {std::lock_guard lock(proc::managed_session.mutex);auto state=proc::managed_session.snapshot();
      if(!op->display.session_matches(state.session,state.app,state.owner)||display_guard::active_token!=op->lease)return false;
      if(!proc::proc.release_display(op->display))return false;}
@@ -221,12 +235,25 @@ class close_service {
    }
    close_worker::result wait_close(){std::vector<HANDLE>handles;for(const auto&pin:op->pinned)handles.push_back(pin->handle);const auto observed=game_process::wait_for_exit(handles,5000);return observed==game_process::exit_observation::stopped?close_worker::result::stopped:observed==game_process::exit_observation::running?close_worker::result::needs_force:close_worker::result::failed;}
    void release_fence(){proc::managed_session.finish_owned_end(op->id,op->session,op->owner);}
-   void complete(close_worker::result state,const char*error){service.update(op,state==close_worker::result::stopped?"stopped":state==close_worker::result::needs_force?"needsForce":"failed",error);if(state==close_worker::result::stopped)op->held.reset();}
+   void complete(close_worker::result state,const char*error){
+    if(state==close_worker::result::stopped&&op->completion){
+     (void)display_guard::attach_release_binding(*op->completion,true,false);
+     if(!service.queue_completion(op)){service.update(op,"failed","cleanupFailed");return;}
+    }
+    service.update(op,state==close_worker::result::stopped?"stopped":state==close_worker::result::needs_force?"needsForce":"failed",error);
+    if(state==close_worker::result::stopped)op->held.reset();
+   }
   } callbacks{*this,op};close_worker::run(callbacks);
  }
  void reconcile_locked(){
   for(auto&entry:records){auto&op=entry.second;if(!op->restored.load()&&display_guard::released(op->lease,op->display)){op->restored.store(true);op->value["displayRestored"]=true;}}
-  close_store::reconcile(records,terminal,terminal_order,[](const operation&op){std::vector<HANDLE>handles;for(const auto&pin:op.pinned)handles.push_back(pin->handle);return !handles.empty()&&game_process::wait_for_exit(handles,0)==game_process::exit_observation::stopped;});
+  for(auto&entry:records){const auto&op=entry.second;
+   if(op->completion&&!op->start_completion_queued&&op->restored.load()&&op->value.value("streamStopped",false)){
+    std::vector<HANDLE>handles;for(const auto&pin:op->pinned)handles.push_back(pin->handle);
+    if(!handles.empty()&&game_process::wait_for_exit(handles,0)==game_process::exit_observation::stopped&&!queue_completion_locked(op)){op->value["state"]="failed";op->value["errorCode"]="cleanupFailed";}
+   }
+  }
+  close_store::reconcile(records,terminal,terminal_order,[](const operation&op){std::vector<HANDLE>handles;for(const auto&pin:op.pinned)handles.push_back(pin->handle);return (!op.completion||op.start_completion_queued)&&!handles.empty()&&game_process::wait_for_exit(handles,0)==game_process::exit_observation::stopped;});
  }
 
  public:
@@ -297,6 +324,9 @@ class close_service {
    for(const auto&identity:op->processes){auto checked=game_process::checked(identity,0);if(!checked)return {{"schemaVersion",2},{"errorCode","identityChanged"}};auto pin=std::make_shared<pinned_process>();pin->handle=checked;op->pinned.push_back(std::move(pin));}
    if(proc::managed_session.begin_owned_end(id,state.session,state.app,state.owner)!=end_result::started)return {{"schemaVersion",2},{"errorCode","busy"}};
    op->display=restored_scope?restored_owner:display_guard::active_owner;op->generation=proc::managed_session.relationship_generation;
+   auto captured=nvhttp::capture_completed_start_release(op->display.client,op->display.session,op->display.app,op->display.stream,op->lease);
+   if(!captured.known){proc::managed_session.finish_owned_end(id,state.session,state.owner);return {{"schemaVersion",2},{"errorCode","unknown"}};}
+   op->completion=std::move(captured.binding); // immutable before records/queue publication
    if(restored_scope)op->restored.store(true);
   }
   op->value={{"schemaVersion",2},{"operationID",id},{"outcome","accepted"},{"state","accepted"},{"errorCode","none"},{"streamStopped",false},{"displayRestored",false}};

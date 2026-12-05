@@ -64,7 +64,7 @@ inline std::wstring event_name(const std::string&t,const wchar_t*suffix){return 
 // restore physical topology after a successor has claimed the virtual display.
 struct lease_gate {
  handle mutex;bool locked=false;
- explicit lease_gate(const std::string&t){mutex.reset(CreateMutexW(nullptr,FALSE,event_name(t,L"-operation").c_str()));if(mutex.value){auto reason=WaitForSingleObject(mutex.value,1000);locked=reason==WAIT_OBJECT_0||reason==WAIT_ABANDONED;}}
+ explicit lease_gate(const std::string&t,DWORD timeout=1000){mutex.reset(CreateMutexW(nullptr,FALSE,event_name(t,L"-operation").c_str()));if(mutex.value){auto reason=WaitForSingleObject(mutex.value,timeout);locked=reason==WAIT_OBJECT_0||reason==WAIT_ABANDONED;}}
  ~lease_gate(){if(locked)ReleaseMutex(mutex.value);}
 };
 inline std::string new_token(){GUID g;if(BCryptGenRandom(nullptr,(PUCHAR)&g,sizeof(g),BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0)throw std::runtime_error("Lease identity unavailable");const char* hex="0123456789abcdef";std::string s;for(auto c:std::vector<unsigned char>((unsigned char*)&g,(unsigned char*)&g+sizeof(g))){s+=hex[c>>4];s+=hex[c&15];}return s;}
@@ -285,6 +285,7 @@ struct recovery_effects {
 // A correlated receipt is written only after the existing guardian algorithm
 // verified physical recovery and only while the exact lease is current.
 inline std::string process_sid(HANDLE process);
+inline bool valid_release_binding_for_lease(const json&lease);
 inline bool write_restored_receipt(const std::string&t,const std::string&nonce,const json&lease,const BY_HANDLE_FILE_INFORMATION&identity){
  if(!token_valid(nonce)||!current(t)||lease.value("token",std::string{})!=t)return false;
  try {
@@ -293,6 +294,7 @@ inline bool write_restored_receipt(const std::string&t,const std::string&nonce,c
    {"retainedDisplayObligations",lease.value("retainedDisplayObligations",json::array())}};
   for(const auto*key:{"sessionID","appUUID","clientID","streamID"})
    if(lease.contains(key)&&lease[key].is_string())receipt[key]=lease[key];
+  if(lease.contains("startReleaseBinding")){if(!valid_release_binding_for_lease(lease))return false;receipt["startReleaseBinding"]=lease.at("startReleaseBinding");}
   const auto bytes=receipt.dump();if(bytes.size()>262144)return false;
   auto temporary=recovery_file();temporary+=L"."+std::wstring(nonce.begin(),nonce.end())+L".tmp";
   {
@@ -838,6 +840,105 @@ inline std::optional<json> retire_expired_accepted(const json&lease,const topolo
  if(!retired)return std::nullopt;
  return retired;
  }catch(...){return std::nullopt;}}
+// This identity is captured by the native journal owner under the end fence.
+using release_binding=luma::start_intent::journal::release_binding;
+using release_completion=luma::start_intent::journal::release_completion;
+inline json release_binding_json(const release_binding&b,bool completed,bool preserved){
+ return {{"version",1},{"operationID",b.operation},{"operationRevision",b.operation_revision},{"resultRevision",b.result_revision},
+ {"clientID",b.client},{"sessionID",b.session},{"appUUID",b.app},{"streamID",b.stream},{"leaseID",b.lease},
+ {"completed",completed},{"gamePreserved",preserved}};
+}
+inline std::optional<release_completion> decode_release_binding(const json&value){try{
+ if(!value.is_object()||value.size()!=11||!value.at("version").is_number_integer()||value.at("version")!=1||!value.at("completed").is_boolean()||!value.at("gamePreserved").is_boolean())return {};
+ for(const auto*key:{"operationRevision","resultRevision"}){
+  const auto limit=std::string(key)=="operationRevision"?2147483647ULL:2147483646ULL;
+  if(!value.at(key).is_number_integer()||value.at(key).get<std::uint64_t>()==0||value.at(key).get<std::uint64_t>()>limit)return {};
+ }
+ release_binding b{value.at("clientID"),value.at("operationID"),value.at("sessionID"),value.at("appUUID"),value.at("streamID"),value.at("leaseID"),
+ value.at("operationRevision").get<std::int32_t>(),value.at("resultRevision").get<std::int32_t>()};
+ if(!luma::start_intent::journal::valid_release_binding(b))return {};
+ return release_completion{b,value.at("completed").get<bool>(),value.at("gamePreserved").get<bool>(),false,false,false};
+ }catch(...){return {};}}
+inline bool release_identity(const json&lease,const release_binding&b){try{
+ return lease.at("token")==b.lease&&lease.at("sessionID")==b.session&&lease.at("appUUID")==b.app&&lease.at("clientID")==b.client&&lease.at("streamID")==b.stream;
+ }catch(...){return false;}}
+inline bool valid_release_binding_for_lease(const json&lease){try{
+ auto binding=decode_release_binding(lease.at("startReleaseBinding"));return binding&&release_identity(lease,binding->binding);
+ }catch(...){return false;}}
+inline bool same_release_binding(const release_binding&a,const release_binding&b){return
+ a.client==b.client&&a.operation==b.operation&&a.session==b.session&&a.app==b.app&&a.stream==b.stream&&a.lease==b.lease&&
+ a.operation_revision==b.operation_revision&&a.result_revision==b.result_revision;}
+inline bool regular_release_file(const fs::path&path){
+ auto attr=GetFileAttributesW(path.c_str());if(attr==INVALID_FILE_ATTRIBUTES||(attr&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return false;
+ auto count=fs::file_size(path);return count>0&&count<=262144;
+}
+inline bool attach_release_binding(const release_binding&b,bool completed=false,bool preserved=false){try{
+ if(!luma::start_intent::journal::valid_release_binding(b))return false;
+ const luma::display_owner owner{b.session,b.app,b.client,b.stream};
+ if(!current(b.lease))return released(b.lease,owner); // live memory only; never creates a durable legacy proof
+ lease_gate operation(b.lease);if(!operation.locked)return false;
+ display_admission::gate admission(root());if(!admission.enter(1000)||!current(b.lease)||!regular_release_file(file()))return false;
+ auto lease=read();if(!release_identity(lease,b))return false;
+ if(lease.contains("startReleaseBinding")){
+  auto previous=decode_release_binding(lease.at("startReleaseBinding"));if(!previous||!same_release_binding(previous->binding,b))return false;
+  if(previous->completed)return completed?previous->game_preserved==preserved:true;
+ }
+ lease["startReleaseBinding"]=release_binding_json(b,completed,preserved);write(lease);return true;
+ }catch(...){return false;}}
+struct completed_release_pin {
+ std::unique_ptr<lease_gate> operation;std::unique_ptr<display_admission::gate> admission;
+ handle config_directory,receipt_file;release_completion proof;
+};
+inline bool no_other_native_writer(){
+ handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));if(snapshot.value==INVALID_HANDLE_VALUE)return false;
+ PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);if(!Process32FirstW(snapshot.value,&entry))return false;
+ do {if(entry.th32ProcessID!=GetCurrentProcessId()&&(_wcsicmp(entry.szExeFile,L"sunshine.exe")==0||_wcsicmp(entry.szExeFile,L"Apollo.exe")==0)){
+  handle process(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,entry.th32ProcessID));
+  if(!process.value||WaitForSingleObject(process.value,0)!=WAIT_OBJECT_0)return false;
+ }}while(Process32NextW(snapshot.value,&entry));return GetLastError()==ERROR_NO_MORE_FILES;
+}
+// Nonblocking acquisition: guardian progress is never awaited under these pins.
+// Worker waits occur outside; journal's existing writer retains this short pin
+// only through its final revalidation, atomic persist and publication.
+inline std::shared_ptr<completed_release_pin> pin_completed_release(std::optional<release_binding>expected={},bool live_success=false,bool preserved=false){try{
+ DWORD session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!support_root_and_session(session)||!owned_journal_location())return {};
+ display_admission::require_regular_root(root()/L"config");if(!regular_release_file(recovery_file()))return {};
+ json initial;{std::ifstream input(recovery_file());input>>initial;}
+ if(!no_other_native_writer())return {};
+ if(!initial.at("version").is_number_integer()||initial.at("version")!=2||initial.at("state")!="restored"||!token_valid(initial.at("token").get<std::string>())||!token_valid(initial.at("nonce").get<std::string>()))return {};
+ std::optional<release_completion> decoded;
+ if(initial.contains("startReleaseBinding")){decoded=decode_release_binding(initial.at("startReleaseBinding"));if(!decoded)return {};}
+ if(expected){
+  if(!luma::start_intent::journal::valid_release_binding(*expected)||!release_identity(initial,*expected))return {};
+  if(decoded&&!same_release_binding(decoded->binding,*expected))return {};
+  // A live callback's exact memory receipt cannot survive a process restart.
+  if(!live_success||(!decoded&&!released(expected->lease,{expected->session,expected->app,expected->client,expected->stream})))return {};
+ }else{
+  if(!decoded||!decoded->completed||!release_identity(initial,decoded->binding)||!no_other_native_writer())return {};
+  expected=decoded->binding;preserved=decoded->game_preserved;
+ }
+ auto pin=std::make_shared<completed_release_pin>();pin->operation=std::make_unique<lease_gate>(expected->lease,0);
+ if(!pin->operation->locked)return {};
+ pin->admission=std::make_unique<display_admission::gate>(root());if(!pin->admission->enter(0))return {};
+ pin->config_directory.reset(CreateFileW((root()/L"config").c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+ BY_HANDLE_FILE_INFORMATION config_identity{};
+ if(!pin->config_directory.value||pin->config_directory.value==INVALID_HANDLE_VALUE||!GetFileInformationByHandle(pin->config_directory.value,&config_identity)||!(config_identity.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(config_identity.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return {};
+ pin->receipt_file.reset(CreateFileW(recovery_file().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+ if(!pin->receipt_file.value||pin->receipt_file.value==INVALID_HANDLE_VALUE||!regular_release_file(recovery_file()))return {};
+ json exact;{std::ifstream input(recovery_file());input>>exact;}if(exact!=initial)return {};
+ const auto&scope=exact.at("terminalScope");const auto&id=pin->admission->identity;
+ for(const auto*key:{"rootVolume","rootHigh","rootLow"})if(!scope.at(key).is_number_unsigned())return {};
+ if(!scope.at("version").is_number_integer()||scope.at("version")!=1||scope.at("rootVolume").get<std::uint64_t>()!=id.dwVolumeSerialNumber||scope.at("rootHigh").get<std::uint64_t>()!=id.nFileIndexHigh||scope.at("rootLow").get<std::uint64_t>()!=id.nFileIndexLow||scope.at("userSID")!=process_sid(GetCurrentProcess()))return {};
+ auto carried=exact.value("retainedDisplayObligations",json::array());
+ auto terminal=display_envelope::finish(json{{"token",expected->lease},{"retainedDisplayObligations",carried}},expected->lease);if(!terminal)return {};
+ if(terminal->has_value()){
+  if(!regular_release_file(file())||read()!=terminal->value()||!accepted_terminal_scope(terminal->value()))return {};
+ }else if(fs::exists(file()))return {};
+ // Process/quiescence checks are local and bounded: no network I/O under
+ // the root/operation pin or journal writer.
+ if(!reboot_virtual_absent()||!no_other_native_writer())return {};
+ pin->proof={*expected,true,preserved,false,false,false};return pin;
+ }catch(...){return {};}}
 inline bool reboot_remove_owned(const json&lease){
  if(reboot_virtual_absent())return true; // Positive current-adapter enumeration, not old tuple absence.
  if(!lease.value("bound",false))return false;

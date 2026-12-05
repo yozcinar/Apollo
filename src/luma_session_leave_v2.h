@@ -18,7 +18,7 @@ inline json action(const std::string& raw){
   struct effects {
     const intent& request;const std::string& fingerprint;
     display_owner display;unsigned long long generation=0;
-    bool stream_effects=false;
+    bool stream_effects=false;std::optional<luma::start_intent::journal::release_binding> completion;
     bool authorized()const{return nvhttp::managed_start_owner(fingerprint,true)==std::optional<std::string>{request.owner};}
     bool still_fenced()const{
       const auto& fence=proc::managed_session;const auto current=fence.current;
@@ -50,7 +50,10 @@ inline json action(const std::string& raw){
       const auto admission=admit(request,observed);
       if(admission.outcome!="reserved")return admission;
       if(fence.begin_owned_end(request.operation,request.session,request.app,request.owner)!=end_result::started)return {};
-      generation=fence.relationship_generation;return admission;
+      generation=fence.relationship_generation;
+      auto captured=nvhttp::capture_completed_start_release(display.client,display.session,display.app,display.stream,request.lease);
+      if(!captured.known){fence.finish_owned_end(request.operation,request.session,request.owner);return failure("nativeUnavailable");}
+      completion=std::move(captured.binding);return admission;
     }
     bool stop_streams(){
       if(!authorized()||!rtsp_stream::prepare_close(display))return false;
@@ -62,6 +65,7 @@ inline json action(const std::string& raw){
       // DPI readback and the cross-process lease gate can wait: do both outside
       // lifecycle/RTSP locks, then fence the nonblocking release signal again.
       display_guard::capture_release_preferences(request.lease,display);
+      if(completion&&!display_guard::attach_release_binding(*completion))return false;
       std::lock_guard lifecycle(proc::managed_session.mutex);
       if(!authorized()||!still_fenced())return false;
       if(display_guard::active_token.empty())return display_guard::released(request.lease,display);
@@ -75,7 +79,14 @@ inline json action(const std::string& raw){
         // exact job's kill-on-close flag and leaves the running game alive.
         held=proc::proc.detach_closed_session(display,false);
       }
-      return bool(held); // handle detach/destruction occurs outside lifecycle
+      if(!held)return false;
+      if(completion){
+        // Opportunistic durable success; a completed lease may already be gone.
+        // The live job still carries the successful exact detach as memory proof.
+        (void)display_guard::attach_release_binding(*completion,true,true);
+        if(!nvhttp::queue_completed_start_release(*completion,true))return false;
+      }
+      return true; // handle detach/destruction occurs outside lifecycle
     }
     bool restored()const{return display_guard::released(request.lease,display);}
     void release_fence(){
