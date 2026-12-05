@@ -32,6 +32,7 @@
 #include "globals.h"
 #include "httpcommon.h"
 #include "logging.h"
+#include "luma_display_settings.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
@@ -569,6 +570,74 @@ namespace confighttp {
    * @api_examples{/api/apps| GET| null}
    */
 #ifdef LUMA_MANAGED_UI
+
+  std::string lumaDisplayConfigText() {
+    std::ifstream input(config::sunshine.config_file,std::ios::binary);
+    if(!input)throw std::runtime_error("Display configuration unavailable");
+    std::string text((std::istreambuf_iterator<char>(input)),{});
+    if(text.size()>2*1024*1024)throw std::runtime_error("Configuration too large");
+    return text;
+  }
+  std::string lumaDisplayRevision(const std::string &text) {
+    const auto digest=crypto::hash(text);const char *hex="0123456789abcdef";std::string result;
+    for(auto byte:digest){result+=hex[byte>>4];result+=hex[byte&15];}return result;
+  }
+  bool lumaDisplaySettingsSupported() {
+    using dd=config::video_t::dd_t;
+    auto option=config::video.dd.configuration_option;
+    return config::video.dd.resolution_option==dd::resolution_option_e::automatic &&
+      config::video.dd.refresh_rate_option==dd::refresh_rate_option_e::automatic &&
+      config::video.dd.hdr_option==dd::hdr_option_e::automatic && config::video.dd.config_revert_on_disconnect &&
+      (option==dd::config_option_e::ensure_only_display || option==dd::config_option_e::ensure_primary ||
+       (!config::video.headless_mode && option==dd::config_option_e::disabled));
+  }
+  nlohmann::json lumaDisplaySettings(const std::string &text,const std::string &outcome="loaded") {
+    bool ready=false;
+#ifdef _WIN32
+    ready=proc::vDisplayDriverStatus==VDISPLAY::DRIVER_STATUS::OK;
+#endif
+    return {{"status",true},{"outcome",outcome},{"revision",lumaDisplayRevision(text)},
+      {"virtualDisplay",config::video.headless_mode},
+      {"keepPhysicalDisplays",config::video.dd.configuration_option==config::video_t::dd_t::config_option_e::ensure_primary},
+      {"driverReady",ready},{"supported",lumaDisplaySettingsSupported()},
+      {"busy",!rtsp_stream::get_all_session_uuids().empty() || proc::proc.virtual_display || proc::managed_session.closing}};
+  }
+  void getLumaDisplaySettings(resp_https_t response,req_https_t request) {
+    if(!authenticate(response,request))return;
+    try {std::lock_guard lock(proc::managed_session.mutex);send_response(response,lumaDisplaySettings(lumaDisplayConfigText()));}
+    catch(...){send_response(response,{{"status",false}});}
+  }
+  void setLumaDisplaySettings(resp_https_t response,req_https_t request) {
+    if(!validateContentType(response,request,"application/json") || !authenticate(response,request))return;
+    try {
+      auto data=nlohmann::json::parse(request->content.string());
+      if(data.size()!=3 || !data.at("revision").is_string() || !data.at("virtualDisplay").is_boolean() || !data.at("keepPhysicalDisplays").is_boolean())throw std::runtime_error("Invalid display settings");
+      std::lock_guard lock(proc::managed_session.mutex);
+      const auto before=lumaDisplayConfigText();auto result=lumaDisplaySettings(before);
+      if(result["busy"].get<bool>())result["outcome"]="busy";
+      else if(data["revision"]!=result["revision"])result["outcome"]="changed";
+      else if(!result["supported"].get<bool>())result["outcome"]="unsupported";
+      else if(data["virtualDisplay"].get<bool>() && !result["driverReady"].get<bool>())result["outcome"]="driverUnavailable";
+      else {
+        const bool virtual_screen=data["virtualDisplay"],keep=data["keepPhysicalDisplays"];
+        const auto next=luma::display_settings::rewrite(before,virtual_screen,keep);
+        const fs::path path(config::sunshine.config_file),temporary=path.string()+".display-settings.tmp";
+        auto cleanup=util::fail_guard([&]{std::error_code error;fs::remove(temporary,error);});
+        {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file<<next;file.flush();if(!file)throw std::runtime_error("Display settings could not be saved");}
+#ifdef _WIN32
+        if(!ReplaceFileW(path.wstring().c_str(),temporary.wstring().c_str(),nullptr,REPLACEFILE_IGNORE_MERGE_ERRORS,nullptr,nullptr))throw std::runtime_error("Display settings could not be saved");
+#else
+        fs::rename(temporary,path);
+#endif
+        config::video.headless_mode=virtual_screen;
+        config::video.dd.configuration_option=!virtual_screen ? config::video_t::dd_t::config_option_e::disabled :
+          (keep ? config::video_t::dd_t::config_option_e::ensure_primary : config::video_t::dd_t::config_option_e::ensure_only_display);
+        result=lumaDisplaySettings(next,"saved");
+      }
+      send_response(response,result);
+    }catch(...){send_response(response,{{"status",false}});}
+  }
+
   void getLumaSession(resp_https_t response, req_https_t request) {
     if(!authenticate(response,request)) return;
     luma::session_snapshot state;
@@ -1623,6 +1692,8 @@ namespace confighttp {
 #endif
     server.resource["^/api/otp$"]["POST"] = getOTP;
 #ifdef LUMA_MANAGED_UI
+    server.resource["^/api/luma/display-settings$"]["GET"] = getLumaDisplaySettings;
+    server.resource["^/api/luma/display-settings$"]["POST"] = setLumaDisplaySettings;
     server.resource["^/api/luma/session$"]["GET"] = getLumaSession;
     server.resource["^/api/luma/session/display/release$"]["POST"] = releaseLumaDisplay;
     server.resource["^/api/luma/session/end$"]["POST"] = endLumaSession;
