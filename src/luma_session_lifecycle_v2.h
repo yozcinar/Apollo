@@ -14,41 +14,33 @@
 #include "luma_driver_gate.h"
 #include "luma_close_order.h"
 #include "luma_observation_policy.h"
+#include "luma_runtime_observation.h"
 #include "luma_close_worker.h"
 #include "luma_close_store.h"
 #include "uuid.h"
 namespace luma::lifecycle {
 using json=nlohmann::json;
-struct game {std::string uuid,name,origin,app_type;std::vector<game_process::identity> processes;};
-struct snapshot {bool valid=false;std::uint64_t revision=0;std::vector<game> games;};
+using game=runtime_observation::game<game_process::identity>;
+struct snapshot {bool valid=false,complete=false;std::uint64_t revision=0;std::vector<game> games;};
 inline std::mutex snapshot_mutex;
 inline snapshot observed;
 inline const std::string epoch=start_intent::lower_uuid(uuid_util::uuid_t::generate().string());
 inline std::string signature;
 inline std::string safe_label(std::string label){if(label.size()>128)label.resize(128);while(!label.empty()&&((unsigned char)label.back()&0xc0)==0x80)label.pop_back();if(!label.empty()&&(unsigned char)label.back()>=0xc0)label.pop_back();for(char&c:label)if((unsigned char)c<32||c==127)c=' ';return label;}
 inline snapshot refresh(){
- std::lock_guard lock(snapshot_mutex);snapshot next;next.valid=true;std::string next_signature;
+ std::lock_guard lock(snapshot_mutex);snapshot next;std::string next_signature;
  try {
   wchar_t module[32768]{};GetModuleFileNameW(nullptr,module,32768);auto file=std::filesystem::path(module).parent_path()/L"config"/L"game-executable-identities.json";
   if(!std::filesystem::exists(file)||std::filesystem::file_size(file)>1024*1024)throw std::runtime_error("Missing identity catalog");
-  std::ifstream input(file);auto data=json::parse(input);
-  if(!data.value("valid",true)||data.value("version",0)!=1||!data.at("games").is_array()||data.at("games").size()>512)throw std::runtime_error("Invalid identity catalog");
+  std::ifstream input(file);auto data=runtime_observation::read_catalog(input);
+  const auto catalog=runtime_observation::parse_catalog(data,start_intent::lower_uuid,
+   [](const std::string&text){auto path=std::filesystem::u8path(text);return path.is_absolute()?path.lexically_normal().make_preferred().wstring():std::wstring{};},
+   [](const std::wstring&a,const std::wstring&b){return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN;});
   std::map<std::string,std::string> names;
   {std::lock_guard lifecycle(proc::managed_session.mutex);for(const auto&a:proc::proc.get_apps())names[a.uuid]=safe_label(a.name);}
-  std::set<std::string> seen;std::map<std::pair<DWORD,unsigned long long>,std::string> process_owners;
-  for(const auto&row:data.at("games")){
-   const auto uuid=row.at("appUUID").get<std::string>();if(!start_intent::native_uuid(uuid)||!seen.insert(uuid).second)throw std::runtime_error("Ambiguous game UUID");
-   std::vector<std::wstring> paths;const auto&executables=row.at("executables");if(!executables.is_array()||executables.size()>32)throw std::runtime_error("Invalid process paths");
-   for(const auto&value:executables){auto path=std::filesystem::u8path(value.get<std::string>());if(!path.is_absolute())throw std::runtime_error("Non-absolute process identity");paths.push_back(path.wstring());}
-   const auto current=game_process::observe(paths);if(!current.valid)next.valid=false;
-   for(const auto&id:current.games){const auto identity=std::make_pair(id.pid,id.created);auto prior=process_owners.find(identity);if(prior!=process_owners.end()&&prior->second!=uuid)throw std::runtime_error("Ambiguous process assignment");process_owners[identity]=uuid;next_signature+=uuid+":"+std::to_string(id.pid)+":"+std::to_string(id.created)+";";}
-   if(!current.games.empty()){
-    const auto origin=row.value("origin",std::string("unknown")),app_type=row.value("appType",std::string("unknown"));
-    if((origin!="manual"&&origin!="steam"&&origin!="unknown")||app_type.empty()||app_type.size()>32||app_type.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)throw std::runtime_error("Invalid catalog provenance");
-    next.games.push_back({uuid,names.count(uuid)?names[uuid]:"Game",origin,app_type,current.games});
-   }
-  }
- }catch(...){next.valid=false;}
+  auto current=runtime_observation::collect<game_process::identity>(catalog,names,game_process::observe);
+  next.valid=current.valid;next.complete=current.complete;next.games=std::move(current.games);next_signature=std::move(current.signature);
+ }catch(...){next.valid=false;next.complete=false;}
  next_signature+=(next.valid?"valid":"unknown");
  if(next_signature!=signature){if(observed.revision==UINT64_MAX){next.valid=false;return next;}++observed.revision;signature=next_signature;}
  next.revision=observed.revision;
