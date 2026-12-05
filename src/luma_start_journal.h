@@ -1,4 +1,6 @@
 #pragma once
+#define LUMA_REBOOT_JOURNAL_V1 1
+#define LUMA_REBOOT_STREAM_PROBE_V1 1
 #define LUMA_START_EXISTING_V1 1
 #define LUMA_START_EXISTING_HANDOFF_V1 1
 // Native-owned start admission. This is not a capability declaration: RTSP,
@@ -420,6 +422,42 @@ public:
         if (unresolved(entry) || entry.value.state == "streaming") return cold_observation::blocked;
       }
     return any ? cold_observation::terminal : cold_observation::empty;
+  }
+  // Called only by the existing cold native file owner, with its exclusive
+  // writer lock and unpublished admission held through atomic file replacement.
+  // Display proof belongs to the same exact lease; another client's unresolved
+  // row makes the entire operation fail, rather than broadening cleanup.
+  struct reboot_scope {
+    std::string client,session,app,stream,lease;
+    bool prior_boot=false,exclusive_writer=false,runtime_quiescent=false,display_verified=false;
+  };
+  static std::optional<std::string> reconcile_reboot(const std::string&bytes,const reboot_scope&scope) {
+    if(!scope.prior_boot||!scope.exclusive_writer||!scope.runtime_quiescent||!scope.display_verified||
+       !native_uuid(scope.client)||!native_uuid(scope.session)||!native_uuid(scope.app)||!positive_app(scope.stream)||
+       scope.lease.size()!=32||scope.lease.find_first_not_of("0123456789abcdef")!=std::string::npos)return {};
+    table rows;if(!bytes.empty()&&!decode(bytes,rows))return {};
+    entry* candidate=nullptr;
+    for(auto&client:rows)for(auto&e:client.second.records) {
+      if(!unresolved(e)&&e.value.state!="streaming")continue;
+      if(candidate||lower_uuid(client.first)!=lower_uuid(scope.client)||!e.effects||e.tombstone||
+         e.value.operation_revision!=client.second.cursor||e.intent.expected!=client.second.cursor-1||
+         lower_uuid(e.value.session)!=lower_uuid(scope.session)||lower_uuid(e.value.app)!=lower_uuid(scope.app)||
+         e.stream!=scope.stream||(!e.value.lease.empty()&&e.value.lease!=scope.lease)||
+         (e.value.state!="streaming"&&!(e.value.state=="cancelling"&&e.value.cancellation_requested&&e.value.cleanup=="blocked"&&e.value.error=="recoveryPending")))return {};
+      candidate=&e;
+    }
+    if(!candidate)return bytes; // exact prior commit, or no journal obligation.
+    auto&r=candidate->value;if(r.result_revision==2147483647)return {};
+    r.state="cancelled";r.cleanup="verified";r.error="none";r.cancellation_requested=true;r.game_preserved=false;
+    ++r.result_revision;
+    return encode(rows);
+  }
+  // A projection for startup channel intent only, never cleanup permission.
+  static bool cold_streaming_matches(const std::string&bytes,const reboot_scope&scope) {
+    if(!reconcile_reboot(bytes,scope))return false;
+    table rows;if(bytes.empty()||!decode(bytes,rows))return false;
+    for(const auto&client:rows)for(const auto&e:client.second.records)if(e.value.state=="streaming")return true;
+    return false;
   }
   journal(std::string boot, std::function<bool(const std::string &)> persist)
       : boot_(lower_uuid(std::move(boot))), persist_(std::move(persist)), writer_([this] {

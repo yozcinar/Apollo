@@ -1,5 +1,6 @@
 #pragma once
 #include <nlohmann/json.hpp>
+#include "luma_display_reboot.h"
 #include <optional>
 #include <string>
 #include <set>
@@ -30,6 +31,17 @@ inline std::optional<json> accept_current(const json&lease,const std::string&tok
  auto out=lease;out["physicalReturnDisposition"]="userAcceptedCurrentLayout";out["acceptedSnapshot"]=snapshot;
  for(const auto*field:{"acceptedScopeVersion","acceptedLeaseSHA256","acceptedSID","acceptedSession","acceptedProofPID","acceptedProofStart","acceptedRootVolume","acceptedRootHigh","acceptedRootLow"})out[field]=scope.at(field);
  if(!accepted(out)||out.dump().size()>262144)return std::nullopt;
+ return out;
+ }catch(...){return std::nullopt;}}
+// This typed disposition closes only an absent previous-boot resource debt.
+// Preserve the accepted physical decision, original GUID and all retained audit.
+inline std::optional<json> retire_absent_resource(const json&lease,display_reboot::resource_evidence proof){try{
+ if(!accepted(lease)||!display_reboot::resource_expired(proof)||lease.at("start").get<std::uint64_t>()!=proof.owner_start)return std::nullopt;
+ if(lease.value("bound",false)&&lease.at("guid").get<std::vector<unsigned char>>().size()!=16)return std::nullopt;
+ auto out=lease;out["bound"]=false;
+ if(out.contains("dpi")){out["dpi"]["dirty"]=false;out["dpi"]["result"]="retired_previous_boot_virtual_target";}
+ out["ownedResourceDisposition"]="retired_previous_boot_target_absent";
+ out["resourceRetiredBootRecord"]=proof.now.record;out["resourceRetiredBootTime"]=proof.now.time;
  return out;
  }catch(...){return std::nullopt;}}
 // The one guardian-owned lease remains the only authority. Carry an unresolved

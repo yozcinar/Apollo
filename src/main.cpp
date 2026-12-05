@@ -115,6 +115,10 @@ int main(int argc, char *argv[]) {
   if(argc==3 && std::string_view(argv[1])=="--luma-cold-journal-decode-v1")return luma::display_guard::cold_journal_decode(argv[2]);
   if(argc>1 && std::string_view(argv[1])=="--luma-cold-journal-decode-v1")return 2;
   if(argc==2 && std::string_view(argv[1])=="--luma-display-accept-session-v1")return luma::display_guard::accept_session();
+  if(argc==3 && std::string_view(argv[1])=="--luma-display-probe-reboot-v1")return luma::display_guard::reboot_resume_probe(argv[2]);
+  if(argc>1 && std::string_view(argv[1])=="--luma-display-probe-reboot-v1")return 2;
+  if(argc==2 && std::string_view(argv[1])=="--luma-display-accept-legacy-reboot-v1")return luma::display_guard::accept_session(true);
+  if(argc>1 && std::string_view(argv[1])=="--luma-display-accept-legacy-reboot-v1")return 2;
   if(argc>1 && (std::string_view(argv[1])=="--luma-display-accept-session-v1" || std::string_view(argv[1])=="--luma-display-accept-probe-v1" || std::string_view(argv[1])=="--luma-display-accept-current-layout-v1"))return 2;
   if(argc==2 && std::string_view(argv[1])=="--luma-display-recover-stale")return luma::display_guard::recover_stale();
   if(argc==3 && std::string_view(argv[1])=="--luma-display-recover-stale-v2")return luma::display_guard::recover_stale_v2(argv[2]);

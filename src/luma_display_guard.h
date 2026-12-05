@@ -28,6 +28,8 @@
 #include <nlohmann/json.hpp>
 #include "luma_display_guard_policy.h"
 #include "luma_display_recovery.h"
+#include "luma_display_reboot.h"
+#include "luma_display_boot_event.h"
 #include "luma_display_admission.h"
 #include "luma_display_envelope.h"
 #include "luma_start_journal.h"
@@ -303,6 +305,10 @@ inline bool write_restored_receipt(const std::string&t,const std::string&nonce,c
   return current(t);
  }catch(...){return false;}
 }
+enum class reboot_result { not_applicable, pending, completed };
+inline reboot_result recover_reboot(const json&initial,const std::string&nonce);
+inline json reboot_capture(const topology&baseline);
+inline bool support_root_and_session(DWORD expected);
 inline bool restore(const std::string&t,bool normal,const std::string&receipt_nonce={}){
  for(int attempt=0;attempt<40;attempt++){
   recovery_status(t,"retrying",attempt+1);
@@ -311,6 +317,7 @@ inline bool restore(const std::string&t,bool normal,const std::string&receipt_no
    lease_gate gate(t);if(!gate.locked)throw std::runtime_error("Display lease operation busy");
    if(!current(t))return true;
    auto j=read();if(j.contains("physicalReturnDisposition"))return false;
+   auto reboot=recover_reboot(j,receipt_nonce);if(reboot!=reboot_result::not_applicable){if(reboot==reboot_result::pending){recovery_status(t,"pending",attempt+1);log("previous boot recovery pending; exact proof unavailable");}return reboot==reboot_result::completed;}
    handle owner(OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,j.at("pid").get<DWORD>()));bool alive=owner.value&&owner_identity(owner.value,j)&&WaitForSingleObject(owner.value,0)==WAIT_TIMEOUT;
    topology baseline{unpack<DISPLAYCONFIG_PATH_INFO>(j.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(j.at("modes"))};auto active=query();bool own=false,foreign=false;
    for(const auto&p:active.paths){if(owned(p,j)){own=true;continue;}bool known=std::any_of(baseline.paths.begin(),baseline.paths.end(),[&](const auto&q){return same_target(p,q);});if(!known||virtual_source(p))foreign=true;}
@@ -469,6 +476,7 @@ inline bool set_streaming(bool active,const luma::display_owner&owner){
  return true;
 }
 inline bool accepted_terminal_scope(const json&lease);
+inline std::optional<json> retire_expired_accepted(const json&lease,const topology&baseline,bool fenced);
 inline bool begin(const luma::display_owner&owner={}){try{
  if(!active_token.empty()&&current(active_token)){
   if(release_event.value&&WaitForSingleObject(release_event.value,0)==WAIT_OBJECT_0){bool failed=recovery_failed();retry_recovery();return start_failure::reject(failed?"displayRestoreFailed":"displayRestorePending");}
@@ -488,14 +496,32 @@ inline bool begin(const luma::display_owner&owner={}){try{
   retry_recovery();return start_failure::reject(recovery_failed()?"displayRestoreFailed":"displayRestorePending");
  }
  if(fs::exists(file())&&!display_envelope::accepted(read())){bool failed=recovery_failed();retry_recovery();log("previous recovery must finish before a new display lease");return start_failure::reject(failed?"displayRestoreFailed":"displayRestorePending");}
+ // The exact prior operation gate remains held through the successor commit.
+ // Native's existing managed start caller holds the live journal/session fence;
+ // this path never opens a second journal writer or acts on a live predecessor.
+ std::optional<json> admittedPrior;std::unique_ptr<lease_gate> priorOperation;
+ if(fs::exists(file())){
+  admittedPrior=read();if(!accepted_terminal_scope(*admittedPrior))return start_failure::reject("displayRestorePending");
+  priorOperation=std::make_unique<lease_gate>(admittedPrior->at("token").get<std::string>());
+  if(!priorOperation->locked||read()!=*admittedPrior)return start_failure::reject("displayRestorePending");
+ }
  auto baseline=query();for(const auto&p:baseline.paths)if(virtual_source(p)){log("refused baseline containing a foreign virtual display");return start_failure::reject("displayLeaseBusy");}
  if(other_host_busy()){log("another host is busy; display lease refused");return start_failure::reject("anotherHostBusy");}
  {
   display_admission::gate admission(root());if(!admission.enter(1000))return start_failure::reject("displayRestorePending");
-  std::optional<json> prior;if(fs::exists(file())){prior=read();if(!display_envelope::accepted(*prior)||!accepted_terminal_scope(*prior))return start_failure::reject("displayRestorePending");}
+  std::optional<json> prior;if(fs::exists(file())){
+   prior=read();if(!admittedPrior||*prior!=*admittedPrior||!display_envelope::accepted(*prior)||!accepted_terminal_scope(*prior))return start_failure::reject("displayRestorePending");
+   if(!owner.empty()){
+    prior=retire_expired_accepted(*prior,baseline,priorOperation&&priorOperation->locked&&admission.locked);
+    if(!prior)return start_failure::reject("displayRestorePending");
+   }
+  }else if(admittedPrior)return start_failure::reject("displayRestorePending");
   active_token=new_token();active_owner=owner;auto start=creation(GetCurrentProcess());if(!start)return start_failure::reject("guardianUnavailable");
   json j={{"version",1},{"token",active_token},{"pid",GetCurrentProcessId()},{"start",start},{"ownerPort",config::sunshine.port},{"bound",false},{"paths",bytes(baseline.paths)},{"modes",bytes(baseline.modes)}};
   save_owner(j,owner);
+  DWORD session=0;if(ProcessIdToSessionId(GetCurrentProcessId(),&session)&&support_root_and_session(session)) {
+   try{j["rebootRecovery"]=reboot_capture(baseline);}catch(const std::exception&e){log(std::string("automatic reboot identity unavailable: ")+e.what());}
+  }
   if(prior){auto next=display_envelope::successor(*prior,j);if(!next)return start_failure::reject("displayRestorePending");j=std::move(*next);}
   if(!write_pending_admission(active_token,j))throw std::runtime_error("Display admission status could not be committed");
   write(j);
@@ -689,12 +715,16 @@ inline bool owned_journal_location(){try{
  const auto actual=fs::absolute(fs::u8path(value)).lexically_normal().wstring(),expected=(root()/L"config"/L"state.json").lexically_normal().wstring();
  return CompareStringOrdinal(actual.c_str(),(int)actual.size(),expected.c_str(),(int)expected.size(),TRUE)==CSTR_EQUAL;
  }catch(...){return false;}}
-inline int accept_session(){
+inline bool reboot_virtual_absent();
+inline luma::start_intent::journal::reboot_scope reboot_journal_scope(const json&lease);
+inline int accept_session(bool legacy_reboot=false){
  auto reject=[](const char*reason,int code=4){std::cerr<<json{{"outcome","blocked"},{"reason",reason}}.dump()<<std::endl;return code;};
  try{
  DWORD session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!support_root_and_session(session))return reject("wrongTestRootOrSession",2);
  display_admission::require_regular_root(root()/L"config");
  auto sid=process_sid(GetCurrentProcess());auto initial=read();
+ auto observedBoot=legacy_reboot?display_reboot::read_boot():display_reboot::boot{};
+ if(legacy_reboot&&(initial.contains("rebootRecovery")||!display_reboot::legacy_allowed({observedBoot,initial.at("start").get<std::uint64_t>(),creation(GetCurrentProcess()),true,true,true,true,reboot_virtual_absent()})))return reject("legacyPriorBootNotProven");
  if(!owned_journal_location())return reject("unownedJournalRoot");
  if(!old_owner_stopped(initial)||!no_native_writer()||other_host_busy())return reject("hostWriterActiveOrUnknown");
  const auto leaseHash=lease_file_sha(),snapshot=active_topology_sha();if(leaseHash.empty()||snapshot.empty())return reject("snapshotUnavailable");
@@ -711,12 +741,18 @@ inline int accept_session(){
  {
   luma::start_intent::journal_file journal(root()/L"config");std::string data;if(!journal.read(data))return reject("journalWriterActiveOrUnknown");
   using state=luma::start_intent::journal::cold_observation;auto journalState=luma::start_intent::journal::inspect_cold(data);
-  if(journalState!=state::empty&&journalState!=state::terminal)return reject("journalNotTerminal");
+  std::optional<std::string> recovered;
+  if(legacy_reboot){recovered=luma::start_intent::journal::reconcile_reboot(data,reboot_journal_scope(initial));if(!recovered)return reject("journalScopeNotRecoverable");}
+  else if(journalState!=state::empty&&journalState!=state::terminal)return reject("journalNotTerminal");
   const auto t=initial.at("token").get<std::string>();lease_gate tokenGate(t);if(!tokenGate.locked)return reject("leaseBusy");
   display_admission::gate admission(root());if(!admission.enter(1000)||!current(t))return reject("leaseReplaced");
   auto exact=read();if(!old_owner_stopped(exact)||!no_native_writer()||lease_file_sha()!=leaseHash||active_topology_sha()!=snapshot)return reject("scopeOrSnapshotChanged");
+  if(legacy_reboot){auto now=display_reboot::read_boot();if(now.record!=observedBoot.record||now.time!=observedBoot.time||
+      !display_reboot::legacy_allowed({now,exact.at("start").get<std::uint64_t>(),creation(GetCurrentProcess()),true,lease_file_sha()==leaseHash,active_topology_sha()==snapshot,no_native_writer()&&old_owner_stopped(exact),reboot_virtual_absent()}))return reject("legacyScopeChanged");}
   auto scope=json{{"acceptedScopeVersion",1},{"acceptedLeaseSHA256",leaseHash},{"acceptedSession",session},{"acceptedSID",sid},{"acceptedProofPID",GetCurrentProcessId()},{"acceptedProofStart",creation(GetCurrentProcess())},{"acceptedRootVolume",admission.identity.dwVolumeSerialNumber},{"acceptedRootHigh",admission.identity.nFileIndexHigh},{"acceptedRootLow",admission.identity.nFileIndexLow}};
-  auto accepted=display_envelope::accept_current(exact,t,snapshot,scope);if(!accepted||!accepted_terminal_scope(*accepted)||!write_accepted_terminal(t,*accepted))return reject("acceptanceCommitFailed");
+  auto accepted=display_envelope::accept_current(exact,t,snapshot,scope);if(!accepted||!accepted_terminal_scope(*accepted))return reject("acceptanceCommitFailed");
+  if(legacy_reboot&&recovered&&*recovered!=data&&!journal.write(*recovered))return reject("journalCommitFailed");
+  if(!write_accepted_terminal(t,*accepted))return reject("acceptanceCommitFailed");
  }
  if(!ReleaseMutex(serving.value))return reject("channelReleaseFailed");releaseServing.value=nullptr;
  std::cout<<json{{"outcome","userAcceptedCurrentLayout"}}.dump()<<std::endl;
@@ -724,8 +760,211 @@ inline int accept_session(){
  // in the same lease after this process exits; future work needs fresh proof.
  return 0;
  }catch(...){return reject("acceptanceUnavailable",2);}}
+// Reboot recovery uses this guardian's existing private Test root and journal.
+// It is deliberately unavailable to daily roots and unknown/legacy auto-cases.
+inline std::string reboot_utf8(std::wstring value){
+ std::transform(value.begin(),value.end(),value.begin(),::towupper);
+ auto n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),(int)value.size(),nullptr,0,nullptr,nullptr);if(n<=0)throw std::runtime_error("Display identity encoding unavailable");
+ std::string out(n,'\0');if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,value.data(),(int)value.size(),out.data(),n,nullptr,nullptr)!=n)throw std::runtime_error("Display identity encoding changed");return out;
+}
+inline std::string reboot_adapter(const DISPLAYCONFIG_PATH_INFO&p){
+ DISPLAYCONFIG_ADAPTER_NAME info{};info.header={DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,sizeof(info),p.targetInfo.adapterId,0};
+ if(DisplayConfigGetDeviceInfo(&info.header)||!info.adapterDevicePath[0])throw std::runtime_error("Display adapter identity unavailable");return reboot_utf8(info.adapterDevicePath);
+}
+inline display_reboot::device reboot_device(const DISPLAYCONFIG_PATH_INFO&p){
+ DISPLAYCONFIG_TARGET_DEVICE_NAME info{};info.header={DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,sizeof(info),p.targetInfo.adapterId,p.targetInfo.id};
+ if(DisplayConfigGetDeviceInfo(&info.header)||!info.monitorDevicePath[0])throw std::runtime_error("Physical monitor identity unavailable");
+ return {reboot_adapter(p),reboot_utf8(info.monitorDevicePath),(std::uint64_t)(DWORD)p.targetInfo.adapterId.HighPart<<32|p.targetInfo.adapterId.LowPart,p.targetInfo.id,p.sourceInfo.id};
+}
+inline json reboot_capture(const topology&baseline){
+ const auto boot=display_reboot::read_boot();if(!boot.record||!boot.time||baseline.paths.empty()||baseline.paths.size()>16)throw std::runtime_error("Reboot baseline unavailable");
+ json devices=json::array();std::set<std::pair<DWORD,UINT32>> sources;
+ std::vector<display_reboot::device> keys;
+ for(const auto&p:baseline.paths){
+  if(virtual_source(p)||!sources.emplace(p.sourceInfo.adapterId.LowPart,p.sourceInfo.id).second)throw std::runtime_error("Cloned/virtual reboot baseline unavailable");
+  auto d=reboot_device(p);keys.push_back(d);devices.push_back({{"adapter",d.adapter},{"monitor",d.monitor}});
+ }
+ if(!display_reboot::match_devices(keys,keys))throw std::runtime_error("Physical identities ambiguous");
+ return {{"version",1},{"bootRecord",boot.record},{"bootTime",boot.time},{"physical",devices}};
+}
+inline topology reboot_all_paths(){
+ const auto deadline=GetTickCount64()+2000;
+ for(int attempt=0;attempt<5&&GetTickCount64()<deadline;attempt++){
+  UINT32 paths=0,modes=0;if(GetDisplayConfigBufferSizes(QDC_ALL_PATHS,&paths,&modes)||!display_recovery::bounded_path_counts(paths,modes,sizeof(DISPLAYCONFIG_PATH_INFO),sizeof(DISPLAYCONFIG_MODE_INFO)))throw std::runtime_error("Bounded all-path query unavailable");
+  topology all;all.paths.resize(paths);all.modes.resize(modes);const auto pc=paths,mc=modes;
+  auto code=QueryDisplayConfig(QDC_ALL_PATHS,&paths,all.paths.data(),&modes,all.modes.data(),nullptr);
+  if(code==ERROR_INSUFFICIENT_BUFFER||code==ERROR_GEN_FAILURE||code==ERROR_NOT_READY){Sleep(25*(attempt+1));continue;}
+  if(code||paths>pc||modes>mc||GetTickCount64()>=deadline)throw std::runtime_error("All-path query changed");all.paths.resize(paths);all.modes.resize(modes);return all;
+ }
+ throw std::runtime_error("All-path query did not stabilize");
+}
+inline bool reboot_layout_matches(const topology&expected,const topology&actual){
+ if(!matches(expected,actual))return false;
+ for(const auto&p:expected.paths){auto found=std::find_if(actual.paths.begin(),actual.paths.end(),[&](const auto&q){return same_target(p,q);});
+  if(found==actual.paths.end()||p.targetInfo.rotation!=found->targetInfo.rotation||p.targetInfo.scaling!=found->targetInfo.scaling)return false;
+ }
+ return true;
+}
+inline bool reboot_virtual_absent(){
+ // ALL_PATHS contains possible outputs on installed adapters, including an
+ // unplugged VDD. Only a positively unavailable, inactive, non-forced target
+ // may be ignored; transient active paths and unknown status stay pending.
+ const auto all=reboot_all_paths();if(all.paths.empty())return false;
+ for(const auto&p:all.paths){
+  const auto adapter=reboot_adapter(p);if(adapter.empty())return false;
+  if(adapter.rfind("\\\\?\\PCI#",0)==0)continue;
+  if(p.targetInfo.targetAvailable||(p.flags&DISPLAYCONFIG_PATH_ACTIVE)||
+     (p.targetInfo.statusFlags&~(UINT32)DISPLAYCONFIG_TARGET_FORCIBLE))return false;
+ }
+ return true;
+}
+// Called only inside begin's exact predecessor operation + root admission
+// gates. The output and its successor are published by one existing lease write.
+inline std::optional<json> retire_expired_accepted(const json&lease,const topology&baseline,bool fenced){try{
+ DWORD session=0;
+ if(!fenced||!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!support_root_and_session(session)||!owned_journal_location()||!accepted_terminal_scope(lease))return std::nullopt;
+ const auto now=display_reboot::read_boot();
+ display_reboot::resource_evidence proof{now,lease.at("start").get<std::uint64_t>(),creation(GetCurrentProcess()),true,old_owner_stopped(lease),true,true,false,true};
+ // Same-boot and unknown evidence keep the original obligations untouched.
+ proof.virtual_absent=true;if(!display_reboot::resource_expired(proof))return lease;
+ const auto snapshot=active_topology_sha();if(snapshot.empty()||!matches(baseline,query())||other_host_busy())return std::nullopt;
+ proof.virtual_absent=reboot_virtual_absent();
+ const auto checked=display_reboot::read_boot();
+ proof.lease_stable=current(lease.at("token").get<std::string>())&&read()==lease;
+ proof.snapshot_stable=active_topology_sha()==snapshot&&matches(baseline,query());
+ proof.scope=accepted_terminal_scope(lease)&&support_root_and_session(session)&&owned_journal_location()&&checked.record==now.record&&checked.time==now.time;
+ proof.owner_stopped=old_owner_stopped(lease);proof.fenced=fenced&&!other_host_busy();
+ auto retired=display_envelope::retire_absent_resource(lease,proof);
+ if(!retired)return std::nullopt;
+ return retired;
+ }catch(...){return std::nullopt;}}
+inline bool reboot_remove_owned(const json&lease){
+ if(reboot_virtual_absent())return true; // Positive current-adapter enumeration, not old tuple absence.
+ if(!lease.value("bound",false))return false;
+ const auto raw=lease.at("guid").get<std::vector<unsigned char>>();if(raw.size()!=sizeof(GUID))return false;
+ GUID guid;memcpy(&guid,raw.data(),sizeof(guid));handle driver(SUDOVDA::OpenDevice(&SUDOVDA::SUVDA_INTERFACE_GUID));
+ if(!driver.value||driver.value==INVALID_HANDLE_VALUE||!SUDOVDA::CheckProtocolCompatible(driver.value))return false;
+ if(!SUDOVDA::RemoveVirtualDisplay(driver.value,guid))return false;
+ const auto deadline=GetTickCount64()+2000;for(int i=0;i<20&&GetTickCount64()<deadline;i++){if(reboot_virtual_absent())return true;Sleep(50);}return false;
+}
+inline topology reboot_remap(const json&lease){
+ const auto&meta=lease.at("rebootRecovery");if(meta.at("version")!=1||!meta.at("physical").is_array())throw std::runtime_error("Reboot identity metadata invalid");
+ topology old{unpack<DISPLAYCONFIG_PATH_INFO>(lease.at("paths")),unpack<DISPLAYCONFIG_MODE_INFO>(lease.at("modes"))};
+ std::vector<display_reboot::device> saved;for(const auto&d:meta.at("physical"))saved.push_back({d.at("adapter").get<std::string>(),d.at("monitor").get<std::string>()});
+ if(old.paths.size()!=saved.size()||saved.empty()||saved.size()>16)throw std::runtime_error("Reboot baseline size changed");
+ const auto all=reboot_all_paths(),active=query();std::vector<DISPLAYCONFIG_PATH_INFO> selected;std::vector<display_reboot::device> present;
+ std::set<std::pair<std::string,UINT32>> sources;
+ for(const auto&d:saved){
+  std::optional<DISPLAYCONFIG_PATH_INFO> chosen;
+  // Prefer a current active source so a verified already-restored layout is a no-op.
+  for(const auto*set:{&active,&all})for(const auto&p:set->paths){
+   if(!p.targetInfo.targetAvailable||reboot_adapter(p)!=d.adapter)continue;
+   auto key=reboot_device(p);if(key.monitor!=d.monitor)continue;
+   if(chosen&&!same_target(*chosen,p))throw std::runtime_error("Stable monitor identity ambiguous");
+   if(!chosen&&!sources.count({d.adapter,p.sourceInfo.id}))chosen=p;
+  }
+  if(!chosen)throw std::runtime_error("Saved physical monitor unavailable");
+  sources.emplace(d.adapter,chosen->sourceInfo.id);selected.push_back(*chosen);present.push_back(reboot_device(*chosen));
+ }
+ if(!display_reboot::match_devices(saved,present))throw std::runtime_error("Physical devices changed");
+ // A new physical monitor or any foreign virtual active path is not ours to disable.
+ for(const auto&p:active.paths){if(virtual_source(p))continue;auto d=reboot_device(p);if(std::none_of(saved.begin(),saved.end(),[&](const auto&s){return s.adapter==d.adapter&&s.monitor==d.monitor;}))throw std::runtime_error("Foreign active display prevents reboot restore");}
+ topology result;
+ for(std::size_t i=0;i<old.paths.size();i++){
+  const auto&before=old.paths[i];auto path=selected[i];auto si=before.sourceInfo.modeInfoIdx,ti=before.targetInfo.modeInfoIdx;
+  if(si>=old.modes.size()||ti>=old.modes.size()||old.modes[si].infoType!=DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE||old.modes[ti].infoType!=DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)throw std::runtime_error("Saved display modes invalid");
+  auto source=old.modes[si],target=old.modes[ti];source.adapterId=path.sourceInfo.adapterId;source.id=path.sourceInfo.id;target.adapterId=path.targetInfo.adapterId;target.id=path.targetInfo.id;
+  path.sourceInfo.modeInfoIdx=(UINT32)result.modes.size();result.modes.push_back(source);path.targetInfo.modeInfoIdx=(UINT32)result.modes.size();result.modes.push_back(target);
+  path.targetInfo.rotation=before.targetInfo.rotation;path.targetInfo.scaling=before.targetInfo.scaling;path.targetInfo.refreshRate=before.targetInfo.refreshRate;path.targetInfo.scanLineOrdering=before.targetInfo.scanLineOrdering;path.flags=before.flags;
+  result.paths.push_back(path);
+ }
+ return result;
+}
+inline luma::start_intent::journal::reboot_scope reboot_journal_scope(const json&lease){
+ return {lease.at("clientID").get<std::string>(),lease.at("sessionID").get<std::string>(),lease.at("appUUID").get<std::string>(),lease.at("streamID").get<std::string>(),lease.at("token").get<std::string>(),true,true,true,true};
+}
+inline bool reboot_fenced(const json&lease,display_reboot::boot expected){
+ DWORD session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!support_root_and_session(session)||!current(lease.at("token").get<std::string>())||read()!=lease||!owned_journal_location()||!old_owner_stopped(lease)||!no_native_writer()||other_host_busy())return false;
+ const auto now=display_reboot::read_boot();return now.record==expected.record&&now.time==expected.time;
+}
+struct reboot_effects {
+ json&lease;const std::string&token;const std::string&nonce;display_reboot::boot boot;luma::start_intent::journal_file&journal;std::string original,settled;topology baseline;
+ bool fenced(){return reboot_fenced(lease,boot);}
+ bool prepare_physical(){if(!fenced())return false;baseline=reboot_remap(lease);
+  return SetDisplayConfig((UINT32)baseline.paths.size(),baseline.paths.data(),(UINT32)baseline.modes.size(),baseline.modes.data(),SDC_USE_SUPPLIED_DISPLAY_CONFIG|SDC_ALLOW_CHANGES|SDC_VALIDATE)==ERROR_SUCCESS;
+ }
+ bool remove_virtual(){return fenced()&&reboot_remove_owned(lease);}
+ bool restore_physical(){if(!fenced()||!reboot_virtual_absent())return false;baseline=reboot_remap(lease);if(reboot_layout_matches(baseline,query()))return true;recovery_effects physical{token,lease,baseline,baseline};return physical.restore_physical();}
+ bool verify_physical(){return fenced()&&reboot_layout_matches(baseline,query())&&reboot_virtual_absent();}
+ bool settle_journal(){
+  if(!verify_physical())return false;std::string currentBytes;if(!journal.read(currentBytes)||currentBytes!=original)return false;
+  auto clean=luma::start_intent::journal::reconcile_reboot(original,reboot_journal_scope(lease));if(!clean)return false;
+  settled=*clean;if(settled!=original&&!journal.write(settled))return false;return true;
+ }
+ bool commit_display(){
+  if(!verify_physical())return false;std::string check;if(!journal.read(check)||check!=settled)return false;
+  display_admission::gate admission(root());if(!admission.enter(1000)||!current(token))return false;
+  const auto exact=read();if(exact.at("start")!=lease.at("start")||exact.at("pid")!=lease.at("pid")||exact.value("rebootRecovery",json{})!=lease.value("rebootRecovery",json{}))return false;
+  if(lease.contains("dpi")){lease["dpi"]["dirty"]=false;lease["dpi"]["result"]="retired_previous_boot_virtual_target";}
+  auto terminal=display_envelope::finish(lease,token);if(!terminal)return false;
+  const auto correlated=nonce.empty()?new_token():nonce;
+  if(!write_restored_receipt(token,correlated,lease,admission.identity)||!current(token))return false;
+  if(terminal->has_value())write(terminal->value());else if(!fs::remove(file()))return false;
+  log("previous boot session and verified physical layout reconciled");return true;
+ }
+};
+struct reboot_serving_guard {
+ handle mutex;bool locked=false;
+ reboot_serving_guard(){
+  DWORD session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!support_root_and_session(session))return;
+  const auto sid=process_sid(GetCurrentProcess());if(sid.empty())return;
+  const auto name=L"Local\\LumaHostServing-"+std::wstring(sid.begin(),sid.end())+L"-"+std::to_wstring(session);
+  mutex.reset(CreateMutexW(nullptr,FALSE,name.c_str()));if(!mutex.value)return;
+  auto wait=WaitForSingleObject(mutex.value,0);locked=wait==WAIT_OBJECT_0||wait==WAIT_ABANDONED;
+ }
+ ~reboot_serving_guard(){if(locked)ReleaseMutex(mutex.value);}
+};
+inline reboot_result recover_reboot(const json&initial,const std::string&nonce){
+ DWORD session=0;if(!ProcessIdToSessionId(GetCurrentProcessId(),&session)||!support_root_and_session(session))return reboot_result::not_applicable;
+ if(!initial.contains("rebootRecovery")){
+  const auto now=display_reboot::read_boot();const auto start=initial.at("start").get<std::uint64_t>(),caller=creation(GetCurrentProcess());
+  // A legacy snapshot is safe for the old path only with positive same-boot
+  // evidence. Missing history or a previous boot never authorizes raw-ID replay.
+  return now.record&&now.time&&start>=now.time&&caller>=now.time?reboot_result::not_applicable:reboot_result::pending;
+ }
+ const auto&meta=initial.at("rebootRecovery");auto now=display_reboot::read_boot();
+ display_reboot::boot before{meta.at("bootRecord").get<std::uint64_t>(),meta.at("bootTime").get<std::uint64_t>()};
+ if(now.record==before.record&&now.time==before.time)return reboot_result::not_applicable;
+ if(!display_reboot::prior_boot(before,now,initial.at("start").get<std::uint64_t>(),creation(GetCurrentProcess())))return reboot_result::pending;
+ reboot_serving_guard serving;if(!serving.locked)return reboot_result::pending;
+ const auto token=initial.at("token").get<std::string>();lease_gate operation(token);if(!operation.locked||!reboot_fenced(initial,now))return reboot_result::pending;
+ luma::start_intent::journal_file journal(root()/L"config");std::string original;if(!journal.read(original))return reboot_result::pending;
+ // Validate exact journal scope before doing display work. This computes bytes
+ // only; its existing native file owner commits them after physical verification.
+ if(!luma::start_intent::journal::reconcile_reboot(original,reboot_journal_scope(initial)))return reboot_result::pending;
+ auto lease=initial;reboot_effects effects{lease,token,nonce,now,journal,original,{}, {}};
+ return display_reboot::recover(effects)?reboot_result::completed:reboot_result::pending;
+}
+
+// Read-only startup projection: it only decides whether Test should continue
+// its interrupted channel. Actual recovery later revalidates every fence.
+inline int reboot_resume_probe(const std::string&nonce){
+ if(!token_valid(nonce))return 2;bool interrupted=false;
+ try {
+  DWORD session=0;if(ProcessIdToSessionId(GetCurrentProcessId(),&session)&&support_root_and_session(session)&&owned_journal_location()&&fs::exists(file())) {
+   auto lease=read();if(lease.contains("rebootRecovery")&&!lease.contains("physicalReturnDisposition")) {
+    const auto&m=lease.at("rebootRecovery");const auto now=display_reboot::read_boot();
+    if(display_reboot::prior_boot({m.at("bootRecord").get<std::uint64_t>(),m.at("bootTime").get<std::uint64_t>()},now,lease.at("start").get<std::uint64_t>(),creation(GetCurrentProcess()))&&old_owner_stopped(lease)&&no_native_writer()) {
+     luma::start_intent::journal_file journal(root()/L"config");std::string bytes;
+     interrupted=journal.read(bytes)&&luma::start_intent::journal::cold_streaming_matches(bytes,reboot_journal_scope(lease));
+    }
+   }
+  }
+ }catch(...){interrupted=false;}
+ std::cout<<json{{"version",1},{"nonce",nonce},{"interruptedBoot",interrupted}}.dump()<<std::endl;return 0;
+}
 inline int recover_stale(){if(!fs::exists(file()))return 0;try{return guardian(read().at("token").get<std::string>(),true);}catch(...){return 2;}}
-inline int recover_stale_v2(const std::string&nonce){if(!token_valid(nonce)||!fs::exists(file()))return 2;try{return guardian(read().at("token").get<std::string>(),true,nonce);}catch(...){return 2;}}
+inline int recover_stale_v2(const std::string&nonce){if(!token_valid(nonce)||!fs::exists(file()))return 2;try{reboot_serving_guard serving;if(!serving.locked)return 4;return guardian(read().at("token").get<std::string>(),true,nonce);}catch(...){return 2;}}
 inline bool tests_allowed(){wchar_t allowed[8]{};return GetEnvironmentVariableW(L"LUMA_ALLOW_DISPLAY_GUARD_TEST",allowed,8)==1&&allowed[0]==L'1';}
 inline int controlled_test(bool freeze=false){
  if(!tests_allowed())return 2;
