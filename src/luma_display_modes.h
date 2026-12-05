@@ -2,6 +2,8 @@
 #if defined(_WIN32) && defined(LUMA_MANAGED_UI)
 #include <winsock2.h>
 #include <windows.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -13,13 +15,37 @@ inline json memory=json::array();
 inline std::string memory_stamp;
 inline std::filesystem::path file(){wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);return std::filesystem::path(path).parent_path()/L"config"/L"advertised-display-modes.json";}
 inline std::string driver_stamp(){
- // A missing/unknown driver image allows only this-process observations, never
- // persistent capabilities from an unverified driver installation.
- wchar_t image[32768]{};DWORD size=sizeof(image);
- if(RegGetValueW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Services\\SudoVDA",L"ImagePath",RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ,nullptr,image,&size)!=ERROR_SUCCESS)return {};
- std::wstring path=image;if(path.rfind(L"\\SystemRoot\\",0)==0){wchar_t windows[MAX_PATH]{};GetWindowsDirectoryW(windows,MAX_PATH);path=std::wstring(windows)+path.substr(11);}
- if(path.rfind(L"\\??\\",0)==0)path=path.substr(4);
- try{return std::to_string(std::filesystem::file_size(path))+":"+std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());}catch(...){return {};}
+ // SudoVDA is a UMDF device (WUDFRd), not a Services/SudoVDA kernel
+ // image. Bind observations to the present device's installed driver package.
+ const GUID interface_id={0xe5bcc234,0x1e0c,0x418a,{0xa0,0xd4,0xef,0x8b,0x75,0x01,0x41,0x4d}};
+ HDEVINFO devices=SetupDiGetClassDevsW(&interface_id,nullptr,nullptr,DIGCF_PRESENT|DIGCF_DEVICEINTERFACE);
+ if(devices==INVALID_HANDLE_VALUE)return {};
+ std::wstring inf,version,instance;unsigned count=0;
+ for(DWORD index=0;;index++){
+  SP_DEVINFO_DATA device{};device.cbSize=sizeof(device);
+  if(!SetupDiEnumDeviceInfo(devices,index,&device))break;
+  HKEY key=SetupDiOpenDevRegKey(devices,&device,DICS_FLAG_GLOBAL,0,DIREG_DRV,KEY_QUERY_VALUE);
+  if(key==INVALID_HANDLE_VALUE)continue;
+  auto value=[&](const wchar_t*name){wchar_t data[1024]{};DWORD size=sizeof(data);
+   return RegGetValueW(key,nullptr,name,RRF_RT_REG_SZ,nullptr,data,&size)==ERROR_SUCCESS?std::wstring(data):std::wstring();};
+  auto id=value(L"MatchingDeviceId"),next_inf=value(L"InfPath"),next_version=value(L"DriverVersion");
+  RegCloseKey(key);
+  wchar_t device_id[MAX_DEVICE_ID_LEN]{};
+  if(_wcsicmp(id.c_str(),L"root\\sudomaker\\sudovda")||next_inf.empty()||next_version.empty()||
+     !SetupDiGetDeviceInstanceIdW(devices,&device,device_id,MAX_DEVICE_ID_LEN,nullptr))continue;
+  inf=next_inf;version=next_version;instance=device_id;++count;
+ }
+ SetupDiDestroyDeviceInfoList(devices);
+ if(count!=1||std::filesystem::path(inf).filename()!=std::filesystem::path(inf))return {};
+ wchar_t windows[MAX_PATH]{};if(!GetWindowsDirectoryW(windows,MAX_PATH))return {};
+ try {
+  auto path=std::filesystem::path(windows)/L"INF"/inf;
+  auto identity=instance+L":"+inf+L":"+version;
+  int size=WideCharToMultiByte(CP_UTF8,0,identity.c_str(),-1,nullptr,0,nullptr,nullptr);
+  if(size<=1)return {};std::string stamp(size,'\0');
+  WideCharToMultiByte(CP_UTF8,0,identity.c_str(),-1,stamp.data(),size,nullptr,nullptr);stamp.pop_back();
+  return stamp+":"+std::to_string(std::filesystem::file_size(path))+":"+std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());
+ }catch(...){return {};}
 }
 inline json families(){
  auto current_stamp=driver_stamp();
