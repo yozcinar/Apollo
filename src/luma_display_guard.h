@@ -155,6 +155,13 @@ inline bool begin(){try{
  // No display changes have happened yet. Failure to arm is fail-closed.
  if(current(active_token))fs::remove(file());log("guardian did not arm; no topology change permitted");active_token.clear();return false;
  }catch(const std::exception&e){log(std::string("lease failed: ")+e.what());return false;}}
+inline bool bind_created(const SUDOVDA::VIRTUAL_DISPLAY_ADD_OUT& target,const GUID& guid){try{
+ if(!owns_current_lease())return false;
+ auto j=read();j["bound"]=true;
+ j["ownedLow"]=target.AdapterLuid.LowPart;j["ownedHigh"]=target.AdapterLuid.HighPart;j["ownedTarget"]=target.TargetId;
+ j["guid"]=std::vector<unsigned char>((const unsigned char*)&guid,(const unsigned char*)&guid+sizeof(guid));
+ write(j);return true;
+ }catch(...){return false;}}
 inline bool bind(const std::wstring&name,const GUID&guid){try{
  if(active_token.empty()||!current(active_token))return false;auto j=read();auto current_topology=query();auto found=std::find_if(current_topology.paths.begin(),current_topology.paths.end(),[&](const auto&p){return source_name(p)==name;});if(found==current_topology.paths.end()||!virtual_source(*found))return false;
  j["bound"]=true;j["ownedLow"]=found->targetInfo.adapterId.LowPart;j["ownedHigh"]=found->targetInfo.adapterId.HighPart;j["ownedTarget"]=found->targetInfo.id;

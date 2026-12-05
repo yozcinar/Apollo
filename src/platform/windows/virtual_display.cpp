@@ -13,6 +13,7 @@
 #include <dxgi1_6.h>
 
 #include "virtual_display.h"
+#include "../../luma_virtual_display.h"
 
 using namespace SUDOVDA;
 
@@ -671,6 +672,20 @@ std::wstring createVirtualDisplay(
 		return std::wstring();
 	}
 
+#ifdef LUMA_MANAGED_UI
+ if(!luma::display_guard::bind_created(output,guid)){
+  (void)RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE,guid);return {};
+ }
+ wchar_t deviceName[CCHDEVICENAME]{};
+ const auto deadline=GetTickCount64()+2500;
+ while(!luma::virtual_display::ready(output,deviceName)){
+  if(GetTickCount64()>=deadline){
+   (void)RemoveVirtualDisplay(SUDOVDA_DRIVER_HANDLE,guid);
+   luma::display_guard::log("owned target did not become ready before deadline");return {};
+  }
+  Sleep(25);
+ }
+#else
 	uint32_t retryInterval = 20;
 	wchar_t deviceName[CCHDEVICENAME]{};
 	while (!GetAddedDisplayName(output, deviceName)) {
@@ -681,6 +696,8 @@ std::wstring createVirtualDisplay(
 		}
 		retryInterval *= 2;
 	}
+
+#endif
 
 	wprintf(L"[SUDOVDA] Virtual display added successfully: %ls\n", deviceName);
 	printf("[SUDOVDA] Configuration: W: %d, H: %d, FPS: %d\n", width, height, fps);

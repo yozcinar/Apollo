@@ -769,7 +769,8 @@ namespace proc {
 
           config::video.output_name = display_device::map_display_name(this->display_name);
         } else {
-          BOOST_LOG(warning) << "Virtual Display creation failed, or cannot get created display name in time!";
+          BOOST_LOG(error) << "Owned virtual display is not ready; physical display configuration was not changed.";
+          return false;
         }
       } else {
         // Driver isn't working so we don't need to track virtual display.
