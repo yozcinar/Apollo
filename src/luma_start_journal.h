@@ -1,0 +1,639 @@
+#pragma once
+// Native-owned start admission. This is not a capability declaration: RTSP,
+// preparation and exact resource recovery integration must precede activation.
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <future>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+namespace luma::start_intent {
+inline constexpr std::size_t disk_limit = 256 * 1024, queue_limit = 32, terminal_limit = 16;
+inline bool canonical_uuid(const std::string &s) {
+  if (s.size() != 36)
+    return false;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (s[i] != '-')
+        return false;
+    } else if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')))
+      return false;
+  }
+  return true;
+}
+inline bool positive_app(const std::string &s) {
+  if (s.empty() || s.size() > 10 || s[0] == '0')
+    return false;
+  std::uint64_t n = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9')
+      return false;
+    n = n * 10 + unsigned(c - '0');
+  }
+  return n <= 2147483647;
+}
+struct request {
+  std::string client, operation;
+  std::int32_t expected = 0;
+  std::string kind, app_id, expected_session, expected_app;
+};
+struct result {
+  std::string boot, operation, outcome = "unknown", state = "unknown", cleanup = "none",
+                               error = "none", session, app, lease;
+  std::int32_t start_revision = 0, operation_revision = 0, result_revision = 0;
+  bool cancellation_requested = false, game_preserved = false;
+};
+class journal {
+  using clock = std::chrono::steady_clock;
+  struct entry {
+    request intent;
+    result value;
+    std::string stream;
+    bool tombstone = false, effects = false;
+    clock::time_point deadline{};
+  };
+  struct client_state {
+    std::int32_t cursor = 0;
+    bool required = false;
+    std::vector<entry> records;
+  };
+  using table = std::map<std::string, client_state>;
+  std::string boot_;
+  std::function<bool(const std::string &)> persist_;
+  mutable std::mutex state_mutex_;
+  table published_;
+  bool ready_ = false;
+  std::set<std::pair<std::string, std::string>> volatile_cancel_;
+  std::mutex queue_mutex_;
+  std::condition_variable wake_;
+  std::deque<std::function<void()>> queue_;
+  bool stopping_ = false;
+  std::size_t outstanding_ = 0;
+  std::map<std::string, std::shared_future<result>> pending_cancel_;
+  std::thread writer_;
+  static bool unresolved(const entry &e) {
+    return e.value.state == "accepted" || e.value.state == "executing" ||
+           e.value.state == "awaitingStream" || e.value.state == "cancelling" ||
+           e.value.cleanup == "pending" || e.value.cleanup == "failed" ||
+           e.value.cleanup == "blocked";
+  }
+  static entry *find(client_state &c, const std::string &id) {
+    for (auto &e : c.records)
+      if (e.intent.operation == id)
+        return &e;
+    return nullptr;
+  }
+  result base(const std::string &op, std::int32_t cursor = 0) const {
+    result r;
+    r.boot = boot_;
+    r.operation = op;
+    r.start_revision = cursor;
+    return r;
+  }
+  result rejected(const std::string &op, const std::string &code, std::int32_t cursor = 0) const {
+    auto r = base(op, cursor);
+    r.outcome = "rejected";
+    r.error = code;
+    return r;
+  }
+  static void put(std::string &out, std::uint32_t n) {
+    for (int i = 3; i >= 0; --i)
+      out.push_back(char(n >> (i * 8)));
+  }
+  static void put(std::string &out, const std::string &s) {
+    put(out, std::uint32_t(s.size()));
+    out += s;
+  }
+  static bool get(const std::string &in, std::size_t &p, std::uint32_t &n) {
+    if (p > in.size() || in.size() - p < 4)
+      return false;
+    n = 0;
+    for (int i = 0; i < 4; ++i)
+      n = (n << 8) | static_cast<unsigned char>(in[p++]);
+    return true;
+  }
+  static bool get(const std::string &in, std::size_t &p, std::string &s, std::size_t max = 64) {
+    std::uint32_t n;
+    if (!get(in, p, n) || n > max || p > in.size() || in.size() - p < n)
+      return false;
+    s = in.substr(p, n);
+    p += n;
+    return true;
+  }
+  static bool one_of(const std::string &s, std::initializer_list<const char *> choices) {
+    for (auto c : choices)
+      if (s == c)
+        return true;
+    return false;
+  }
+  static std::string encode(const table &rows) {
+    std::string out = "LUMA-START-1\n";
+    put(out, std::uint32_t(rows.size()));
+    for (const auto &pair : rows) {
+      put(out, pair.first);
+      const auto &c = pair.second;
+      put(out, std::uint32_t(c.cursor));
+      put(out, c.required ? 1u : 0u);
+      put(out, std::uint32_t(c.records.size()));
+      for (const auto &e : c.records) {
+        const auto &r = e.value;
+        put(out, e.intent.operation);
+        put(out, std::uint32_t(e.intent.expected));
+        put(out, e.intent.kind);
+        put(out, e.intent.app_id);
+        put(out, e.intent.expected_session);
+        put(out, e.intent.expected_app);
+        put(out, e.stream);
+        put(out, r.session);
+        put(out, r.app);
+        put(out, r.lease);
+        put(out, r.state);
+        put(out, r.cleanup);
+        put(out, r.error);
+        put(out, std::uint32_t(r.operation_revision));
+        put(out, std::uint32_t(r.result_revision));
+        put(out, (e.tombstone ? 1u : 0u) | (e.effects ? 2u : 0u) |
+                     (r.cancellation_requested ? 4u : 0u) | (r.game_preserved ? 8u : 0u));
+      }
+    }
+    return out;
+  }
+  static bool decode(const std::string &in, table &rows) {
+    const std::string magic = "LUMA-START-1\n";
+    if (in.size() > disk_limit || in.compare(0, magic.size(), magic) != 0)
+      return false;
+    std::size_t p = magic.size();
+    std::uint32_t count;
+    if (!get(in, p, count) || count > 256)
+      return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      std::string id;
+      std::uint32_t cursor, required, n;
+      if (!get(in, p, id) || !canonical_uuid(id) || rows.count(id) || !get(in, p, cursor) ||
+          cursor > 2147483647 || !get(in, p, required) || required != 1 || !get(in, p, n) ||
+          n > terminal_limit + 1)
+        return false;
+      client_state c;
+      c.cursor = std::int32_t(cursor);
+      c.required = true;
+      std::set<std::string> ids;
+      int pending = 0;
+      for (std::uint32_t k = 0; k < n; ++k) {
+        entry e;
+        auto &r = e.value;
+        std::uint32_t expected, rev, change, flags;
+        e.intent.client = id;
+        if (!get(in, p, e.intent.operation) || !canonical_uuid(e.intent.operation) ||
+            !ids.insert(e.intent.operation).second || !get(in, p, expected) ||
+            expected >= 2147483647 || !get(in, p, e.intent.kind) || !get(in, p, e.intent.app_id) ||
+            !get(in, p, e.intent.expected_session) || !get(in, p, e.intent.expected_app) ||
+            !get(in, p, e.stream) || !get(in, p, r.session) || !get(in, p, r.app) ||
+            !get(in, p, r.lease) || !get(in, p, r.state) || !get(in, p, r.cleanup) ||
+            !get(in, p, r.error) || !get(in, p, rev) || rev == 0 || rev > cursor ||
+            !get(in, p, change) || change == 0 || change > 2147483647 || !get(in, p, flags) ||
+            flags > 15)
+          return false;
+        e.intent.expected = std::int32_t(expected);
+        r.operation = e.intent.operation;
+        r.operation_revision = std::int32_t(rev);
+        r.result_revision = std::int32_t(change);
+        e.tombstone = flags & 1;
+        e.effects = flags & 2;
+        r.cancellation_requested = flags & 4;
+        r.game_preserved = flags & 8;
+        if (!one_of(r.state, {"accepted", "executing", "awaitingStream", "streaming", "cancelling",
+                              "cancelled", "failed"}) ||
+            !one_of(r.cleanup, {"none", "pending", "verified", "failed", "blocked"}) ||
+            !one_of(r.error,
+                    {"none", "cancelled", "expired", "preparationFailed", "gameLaunchFailed",
+                     "encoderUnavailable", "displayRestorePending", "displayRestoreFailed",
+                     "recoveryPending", "privacyApprovalRequired", "unknown"}))
+          return false;
+        if ((!r.session.empty() || !r.app.empty()) &&
+            (!canonical_uuid(r.session) || !canonical_uuid(r.app)))
+          return false;
+        if (!r.lease.empty() &&
+            (r.session.empty() || r.lease.size() != 32 ||
+             r.lease.find_first_not_of("0123456789abcdef") != std::string::npos))
+          return false;
+        if (!e.stream.empty() && !positive_app(e.stream))
+          return false;
+        if (!e.tombstone &&
+            (!one_of(e.intent.kind, {"play", "resume"}) || !positive_app(e.intent.app_id)))
+          return false;
+        if (!e.tombstone && e.intent.kind == "play" &&
+            (!e.intent.expected_session.empty() || !e.intent.expected_app.empty()))
+          return false;
+        if (!e.tombstone && e.intent.kind == "resume" &&
+            (!canonical_uuid(e.intent.expected_session) || !canonical_uuid(e.intent.expected_app)))
+          return false;
+        if (unresolved(e) && ++pending > 1)
+          return false;
+        c.records.push_back(std::move(e));
+      }
+      rows.emplace(id, std::move(c));
+    }
+    return p == in.size();
+  }
+  result current(const entry &e, std::int32_t cursor, const char *outcome = "noChange") const {
+    auto r = e.value;
+    r.boot = boot_;
+    r.start_revision = cursor;
+    r.outcome = outcome;
+    return r;
+  }
+  // The writer owns mutations; state_mutex_ is held only for bounded memory copies.
+  // Persistence runs without state/lifecycle locks. Queries never wait for it.
+  result commit(table next, const std::string &client, const std::string &operation) {
+    auto bytes = encode(next);
+    if (bytes.size() > disk_limit)
+      return rejected(operation, "limit");
+    bool stored = false;
+    try {
+      stored = persist_(bytes);
+    } catch (...) {
+      stored = false;
+    }
+    if (!stored)
+      return rejected(operation, "ioFailure");
+    auto &c = next.at(client);
+    auto r = current(*find(c, operation), c.cursor, "accepted");
+    {
+      std::lock_guard lock(state_mutex_);
+      published_ = std::move(next);
+      if (volatile_cancel_.count({client, operation}) && !r.cancellation_requested) {
+        r.cancellation_requested = true;
+        r.state = "cancelling";
+        r.cleanup = "pending";
+        r.outcome = "unknown";
+        r.error = "cancelled";
+      } else if (r.cancellation_requested)
+        volatile_cancel_.erase({client, operation});
+    }
+    return r;
+  }
+  template <class F>
+  result mutate(const std::string &client, const std::string &op, F fn,
+                const std::string &coalesce = {}) {
+    std::shared_future<result> future;
+    {
+      std::lock_guard lock(queue_mutex_);
+      auto prior = pending_cancel_.find(coalesce);
+      if (!coalesce.empty() && prior != pending_cancel_.end())
+        future = prior->second;
+      else {
+        if (stopping_ || outstanding_ >= queue_limit)
+          return rejected(op, "limit");
+        const auto admission_deadline = clock::now() + std::chrono::seconds(5);
+        auto task = std::make_shared<std::packaged_task<result()>>(
+            [this, client, op, fn, admission_deadline] {
+              if (clock::now() >= admission_deadline) {
+                auto r = base(op);
+                r.error = "unknown";
+                return r;
+              }
+              table next;
+              {
+                std::lock_guard state(state_mutex_);
+                if (!ready_)
+                  return rejected(op, "ioFailure");
+                next = published_;
+              }
+              return fn(next);
+            });
+        future = task->get_future().share();
+        ++outstanding_;
+        if (!coalesce.empty())
+          pending_cancel_[coalesce] = future;
+        queue_.push_back([this, task, coalesce] {
+          (*task)();
+          std::lock_guard q(queue_mutex_);
+          --outstanding_;
+          if (!coalesce.empty())
+            pending_cancel_.erase(coalesce);
+        });
+        wake_.notify_one();
+      }
+    }
+    if (future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      auto r = base(op);
+      r.error = "unknown";
+      return r;
+    }
+    return future.get();
+  }
+  static void trim(client_state &c) {
+    const auto limit =
+        terminal_limit + std::size_t(std::any_of(c.records.begin(), c.records.end(), unresolved));
+    while (c.records.size() > limit) {
+      auto i = std::find_if(c.records.begin(), c.records.end(),
+                            [](const auto &e) { return !unresolved(e); });
+      if (i == c.records.end())
+        break;
+      c.records.erase(i);
+    }
+  }
+
+public:
+  journal(std::string boot, std::function<bool(const std::string &)> persist)
+      : boot_(std::move(boot)), persist_(std::move(persist)), writer_([this] {
+          for (;;) {
+            std::function<void()> job;
+            {
+              std::unique_lock lock(queue_mutex_);
+              wake_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+              if (stopping_ && queue_.empty())
+                return;
+              job = std::move(queue_.front());
+              queue_.pop_front();
+            }
+            job();
+          }
+        }) {}
+  ~journal() {
+    {
+      std::lock_guard lock(queue_mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_one();
+    writer_.join();
+  }
+  journal(const journal &) = delete;
+  journal &operator=(const journal &) = delete;
+  // Called once before exposing endpoints/admission. Missing file is represented
+  // by an empty input only by the file adapter after distinguishing I/O errors.
+  bool load(const std::string &bytes) {
+    table next;
+    if (!canonical_uuid(boot_) || (!bytes.empty() && !decode(bytes, next)))
+      return false;
+    bool changed = false;
+    for (auto &c : next)
+      for (auto &e : c.second.records)
+        if (unresolved(e) || e.value.state == "streaming") {
+          e.value.cancellation_requested = true;
+          e.value.state = "cancelling";
+          e.value.cleanup = "blocked";
+          e.value.error = "recoveryPending";
+          if (e.value.result_revision == 2147483647)
+            return false;
+          ++e.value.result_revision;
+          changed = true;
+        }
+    if (changed) {
+      bool ok = false;
+      try {
+        ok = persist_(encode(next));
+      } catch (...) {
+        return false;
+      }
+      if (!ok)
+        return false;
+    }
+    std::lock_guard lock(state_mutex_);
+    published_ = std::move(next);
+    ready_ = true;
+    return true;
+  }
+  result query(const std::string &client, const std::string &op) const {
+    std::lock_guard lock(state_mutex_);
+    if (!ready_)
+      return rejected(op, "ioFailure");
+    auto c = published_.find(client);
+    if (c == published_.end())
+      return base(op);
+    for (const auto &e : c->second.records)
+      if (e.intent.operation == op) {
+        auto r = current(e, c->second.cursor);
+        if (volatile_cancel_.count({client, op}) && !r.cancellation_requested) {
+          r.cancellation_requested = true;
+          r.state = "cancelling";
+          r.cleanup = "pending";
+          r.outcome = "unknown";
+          r.error = "unknown";
+        }
+        return r;
+      }
+    return base(op, c->second.cursor);
+  }
+  bool required(const std::string &client) const {
+    std::lock_guard lock(state_mutex_);
+    auto c = published_.find(client);
+    return !ready_ || (c != published_.end() && c->second.required);
+  }
+  std::size_t outstanding() {
+    std::lock_guard lock(queue_mutex_);
+    return outstanding_;
+  }
+  result begin(request q) {
+    if (!canonical_uuid(q.client) || !canonical_uuid(q.operation) || q.expected < 0 ||
+        !positive_app(q.app_id) || !one_of(q.kind, {"play", "resume"}) ||
+        (q.kind == "play" && (!q.expected_session.empty() || !q.expected_app.empty())) ||
+        (q.kind == "resume" &&
+         (!canonical_uuid(q.expected_session) || !canonical_uuid(q.expected_app))))
+      return rejected(q.operation, "invalid");
+    return mutate(q.client, q.operation, [this, q](table &next) {
+      auto c_it = next.find(q.client);
+      if (c_it == next.end() && next.size() >= 256)
+        return rejected(q.operation, "limit");
+      auto &c = next[q.client];
+      if (auto e = find(c, q.operation)) {
+        if (e->tombstone)
+          return current(*e, c.cursor);
+        if (e->intent.kind != q.kind || e->intent.app_id != q.app_id ||
+            e->intent.expected_session != q.expected_session ||
+            e->intent.expected_app != q.expected_app)
+          return rejected(q.operation, "operationChanged", c.cursor);
+        return current(*e, c.cursor);
+      }
+      if (c.cursor != q.expected)
+        return rejected(q.operation, "revisionChanged", c.cursor);
+      for (const auto &e : c.records)
+        if (unresolved(e))
+          return rejected(q.operation, "busy", c.cursor);
+      if (c.cursor == 2147483647)
+        return rejected(q.operation, "limit", c.cursor);
+      entry e;
+      e.intent = q;
+      e.value = base(q.operation, ++c.cursor);
+      e.value.operation_revision = c.cursor;
+      e.value.result_revision = 1;
+      e.value.state = "accepted";
+      e.deadline = clock::now() + std::chrono::seconds(120);
+      c.required = true;
+      c.records.push_back(e);
+      trim(c);
+      return commit(std::move(next), q.client, q.operation);
+    });
+  }
+  result cancel(const std::string &client, const std::string &op, std::int32_t expected) {
+    if (!canonical_uuid(client) || !canonical_uuid(op) || expected < 0)
+      return rejected(op, "invalid");
+    {
+      std::lock_guard lock(state_mutex_);
+      auto ci = published_.find(client);
+      if (ci != published_.end() && find(ci->second, op)) {
+        auto e = find(ci->second, op);
+        if (e->intent.expected != expected)
+          return rejected(op, "operationChanged", ci->second.cursor);
+        if (e->value.state == "cancelled" || e->value.state == "failed" ||
+            e->value.cancellation_requested)
+          return current(*e, ci->second.cursor);
+        if (volatile_cancel_.size() >= queue_limit && !volatile_cancel_.count({client, op}))
+          return rejected(op, "limit", ci->second.cursor);
+        volatile_cancel_.insert({client, op});
+      }
+    }
+    return mutate(
+        client, op,
+        [this, client, op, expected](table &next) {
+          auto ci = next.find(client);
+          if (ci == next.end() && next.size() >= 256)
+            return rejected(op, "limit");
+          auto &c = next[client];
+          auto e = find(c, op);
+          if (!e) {
+            if (c.cursor != expected)
+              return rejected(op, "revisionChanged", c.cursor);
+            for (const auto &other : c.records)
+              if (unresolved(other))
+                return rejected(op, "busy", c.cursor);
+            if (c.cursor == 2147483647)
+              return rejected(op, "limit", c.cursor);
+            entry tomb;
+            tomb.intent = {client, op, expected, "", "", "", ""};
+            tomb.tombstone = true;
+            tomb.value = base(op, ++c.cursor);
+            tomb.value.operation_revision = c.cursor;
+            tomb.value.result_revision = 1;
+            tomb.value.state = "cancelled";
+            tomb.value.cancellation_requested = true;
+            c.required = true;
+            c.records.push_back(tomb);
+            trim(c);
+          } else {
+            if (e->intent.expected != expected)
+              return rejected(op, "operationChanged", c.cursor);
+            if (e->value.state == "cancelled" || e->value.state == "failed" ||
+                e->value.cancellation_requested)
+              return current(*e, c.cursor);
+            if (e->value.result_revision == 2147483647)
+              return rejected(op, "limit", c.cursor);
+            ++e->value.result_revision;
+            e->value.cancellation_requested = true;
+            e->value.state = e->effects ? "cancelling" : "cancelled";
+            e->value.cleanup = e->effects ? "pending" : "none";
+          }
+          return commit(std::move(next), client, op);
+        },
+        client + op);
+  }
+  bool effect_allowed(const std::string &client, const std::string &op) const {
+    std::lock_guard lock(state_mutex_);
+    if (!ready_ || volatile_cancel_.count({client, op}))
+      return false;
+    auto ci = published_.find(client);
+    if (ci == published_.end())
+      return false;
+    for (const auto &e : ci->second.records)
+      if (e.intent.operation == op)
+        return !e.value.cancellation_requested &&
+               (e.value.state == "executing" || e.value.state == "awaitingStream" ||
+                e.value.state == "streaming") &&
+               (e.value.state == "streaming" || clock::now() < e.deadline);
+    return false;
+  }
+  result claim(const std::string &client, const std::string &op, std::int32_t revision,
+               const std::string &session, const std::string &app, const std::string &stream) {
+    if (!canonical_uuid(session) || !canonical_uuid(app) || !positive_app(stream))
+      return rejected(op, "invalid");
+    return mutate(client, op, [=](table &next) {
+      auto ci = next.find(client);
+      if (ci == next.end())
+        return rejected(op, "operationChanged");
+      auto &c = ci->second;
+      auto e = find(c, op);
+      if (!e || e->value.result_revision != revision || e->value.state != "accepted")
+        return rejected(op, "operationChanged", c.cursor);
+      {
+        std::lock_guard lock(state_mutex_);
+        if (volatile_cancel_.count({client, op}))
+          return rejected(op, "cancelled", c.cursor);
+      }
+      if (clock::now() >= e->deadline)
+        return rejected(op, "expired", c.cursor);
+      if (e->intent.kind == "resume" &&
+          (session != e->intent.expected_session || app != e->intent.expected_app))
+        return rejected(op, "sessionChanged", c.cursor);
+      if (revision == 2147483647)
+        return rejected(op, "limit", c.cursor);
+      e->value.session = session;
+      e->value.app = app;
+      e->stream = stream;
+      e->effects = true;
+      e->value.state = "executing";
+      ++e->value.result_revision;
+      return commit(std::move(next), client, op);
+    });
+  }
+  result transition(const std::string &client, const std::string &op, std::int32_t revision,
+                    const std::string &state, const std::string &lease) {
+    if (!one_of(state, {"awaitingStream", "streaming"}) ||
+        (!lease.empty() && lease != "none" &&
+         (lease.size() != 32 || lease.find_first_not_of("0123456789abcdef") != std::string::npos)))
+      return rejected(op, "invalid");
+    return mutate(client, op, [=](table &next) {
+      auto ci = next.find(client);
+      if (ci == next.end())
+        return rejected(op, "operationChanged");
+      auto &c = ci->second;
+      auto e = find(c, op);
+      if (!e || e->value.result_revision != revision || e->value.cancellation_requested ||
+          e->value.state == "cancelled" || e->value.state == "failed")
+        return rejected(op, "operationChanged", c.cursor);
+      {
+        std::lock_guard lock(state_mutex_);
+        if (volatile_cancel_.count({client, op}))
+          return rejected(op, "cancelled", c.cursor);
+      }
+      if (revision == 2147483647)
+        return rejected(op, "limit", c.cursor);
+      e->value.state = state;
+      if (lease != "none")
+        e->value.lease = lease;
+      ++e->value.result_revision;
+      return commit(std::move(next), client, op);
+    });
+  }
+  result finish(const std::string &client, const std::string &op, bool verified,
+                bool game_preserved) {
+    return mutate(client, op, [=](table &next) {
+      auto ci = next.find(client);
+      if (ci == next.end())
+        return rejected(op, "operationChanged");
+      auto &c = ci->second;
+      auto e = find(c, op);
+      if (!e || !e->value.cancellation_requested)
+        return rejected(op, "operationChanged", c.cursor);
+      if (e->value.state == "cancelled")
+        return current(*e, c.cursor);
+      if (e->value.result_revision == 2147483647)
+        return rejected(op, "limit", c.cursor);
+      e->value.cleanup = verified ? "verified" : "blocked";
+      e->value.state = verified ? "cancelled" : "cancelling";
+      e->value.error = verified ? "none" : "privacyApprovalRequired";
+      e->value.game_preserved = game_preserved;
+      ++e->value.result_revision;
+      return commit(std::move(next), client, op);
+    });
+  }
+};
+} // namespace luma::start_intent
