@@ -4,10 +4,10 @@
     "patchCount":  69,
     "patchSeriesHeadCommit":  "a5cb66eb34f1352a61d6c1296a4e251aa8f8872c",
     "sourceTree":  "1ad64668a704752a7c5b14eb81937ead4236cc13",
-    "productManifestFile":  "scripts/windows/product-manifest-0.6.0-beta.6-195.json",
-    "productManifestSha256":  "115642c47444b5d1cbed21724189a57cc242ff5b5dd119991b930f4754a5105e",
+    "productManifestFile":  "scripts/windows/product-manifest-0.6.0-beta.6-199.json",
+    "productManifestSha256":  "1c6a5bf581944c63597572c2424f6c162d438a452287cc80ded88a2b968d9623",
     "productVersion":  "0.6.0-beta.6",
-    "productBuild":  195,
-    "shippedEngineSha256":  "5D880CF515160EBB422FCF6802316FABA7C70DC1D485F9A716E2C0D8C641A1D1",
+    "productBuild":  199,
+    "shippedEngineSha256":  "3485D6284DFF72E93935235633FBBD302C77A8DD83E3F6F6287F11AE822D36B6",
     "toolchain":  "MSYS2 UCRT64 (see README.md)"
 }
