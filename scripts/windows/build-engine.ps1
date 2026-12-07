@@ -2,7 +2,7 @@
 # (cmake, ninja, gcc, nodejs/npm and the Apollo build dependencies from the upstream docs).
 param(
  [string]$Msys2Bin = 'C:\msys64\ucrt64\bin',
- [string]$ProductManifest = (Join-Path $PSScriptRoot 'product-manifest-0.6.0-beta.6-199.json'),
+ [string]$ProductManifest = (Join-Path $PSScriptRoot 'product-manifest-0.6.0-beta.6-200.json'),
  [string]$BuildDir = 'build'
 )
 $ErrorActionPreference = 'Stop'

@@ -13,7 +13,7 @@ Proposed tag: `v0.4.6-beta.6` (on the final commit; the patch series ends at the
 3. `powershell -File scripts/windows/build-engine.ps1` (set `-Msys2Bin` if MSYS2 is not in `C:\msys64`). The web UI is installed with `npm ci` from the committed `package-lock.json` (patch 0069), so the build is reproducible.
 4. `powershell -File scripts/windows/verify-source.ps1` checks that the tree is the shipped source.
 
-The build embeds the product manifest in `scripts/windows/product-manifest-0.6.0-beta.6-199.json`; the resulting `sunshine.exe` reports its product version with the product-info command-line option.
+The build embeds the product manifest in `scripts/windows/product-manifest-0.6.0-beta.6-200.json`; the resulting `sunshine.exe` reports its product version with the product-info command-line option.
 
 ## Patches
 
